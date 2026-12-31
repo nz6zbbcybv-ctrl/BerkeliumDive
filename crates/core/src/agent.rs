@@ -103,6 +103,7 @@ impl Agent<'_> {
         let mut strayed = false;
         let mut counted = false;
         let mut moved = false;
+        let mut copied = false;
         let mut wrote = false;
         let mut checked = false;
         let mut done: Vec<String> = Vec::new();
@@ -266,7 +267,12 @@ impl Agent<'_> {
                 _ => false,
             };
             // One copy is enough unless they asked for more.
-            let copying = matches!(&step.action, Action::PressKeys { .. }) && twice && !screen.window.is_empty() && summary(&step.action, &screen).starts_with("Pressed cmd+d");
+            let copies = |a: &Action| screen.app_id == "com.apple.finder" && match a {
+                Action::PressKeys { keys } => matches!(crate::action::parse_keys(keys), Some((m, k)) if m == ["cmd"] && k == "d"),
+                Action::ChooseMenu { path } => path.last().is_some_and(|p| p == "Duplicate"),
+                _ => false,
+            };
+            let copying = copies(&step.action) && copied;
             if copying && !several(goal) {
                 history.push("The copy is already made, so a second one would be a mistake. Do the next part of the goal, or use done.".into());
                 not = Some(step.action.clone());
@@ -351,6 +357,7 @@ impl Agent<'_> {
             match &result {
                 Ok(()) => {
                     saved = saves(&step.action) || (saved && !matches!(step.action, Action::SetText { .. } | Action::ReplaceText { .. }));
+                    copied |= copies(&step.action);
                     moved |= matches!(step.action, Action::MoveFile { .. });
                     wrote |= matches!(step.action, Action::SetText { .. } | Action::ReplaceText { .. });
                     done.push(what.clone());
@@ -474,6 +481,17 @@ fn uncalled_for(action: &Action, goal: &str, screen: &Screen) -> Option<String> 
     if let Action::SetText { text, .. } = action {
         if sum(text).is_some() && screen.app_id != "com.apple.calculator" && goal.to_lowercase().contains("calculator") {
             return Some("Sums go in Calculator, not here. Use open_app to go to Calculator, then press_keys with the whole sum.".into());
+        }
+    }
+    if let Action::SetText { id, .. } = action {
+        // "Make a copy called B" is about the copy. The original keeps its name.
+        let file = |e: &&crate::screen::Element| matches!(e.role.as_str(), "row" | "image");
+        let is_copy = |e: &crate::screen::Element| { let n = file_name(e); let n = n.rsplit_once('.').map_or(n, |s| s.0); n.ends_with(" copy") || n.contains(" copy ") };
+        let asked = goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["copy", "duplicate"].contains(&w));
+        if screen.app_id == "com.apple.finder" && asked && screen.element(*id).filter(file).is_some_and(|e| !is_copy(e)) {
+            if let Some(c) = screen.elements.iter().filter(file).find(|e| is_copy(e)) {
+                return Some(format!("That is the original, which keeps its name. The copy is {} \"{}\". Use set_text on that one.", c.id, clean(file_name(c), 80)));
+            }
         }
     }
     if already(action, screen) {
@@ -845,6 +863,33 @@ mod tests {
         assert!(matches!(o, Outcome::Done { .. }) && asked.is_empty());
         // It is told a few times that the answer is yes. Then the person hears it.
         assert_eq!(run_goal("Is there a drums file?", &mut document(), &[LEAVE, LEAVE, LEAVE, LEAVE]).1.len(), 1);
+    }
+
+    #[test]
+    fn a_second_copy_is_never_made_unless_asked_for() {
+        const COPY: &str = r#"{"note":"Copy","do":"press_keys","keys":"cmd+d"}"#;
+        const PICK: &str = r#"{"note":"Pick","do":"click","id":1}"#;
+        let finder = || {
+            let e = Element { id: 1, role: "row".into(), name: "essay.txt".into(), value: "selected".into(), enabled: true, ..Default::default() };
+            Fake { screen: Screen { app: "Finder".into(), app_id: "com.apple.finder".into(), window: "Draft".into(), elements: vec![e], ..Default::default() }, changes: true, ..Default::default() }
+        };
+        let copies = |goal: &str| {
+            let mut d = finder();
+            run_goal(goal, &mut d, &[COPY, PICK, COPY, PICK, COPY, DONE, DONE]);
+            d.did.iter().filter(|a| matches!(a, Action::PressKeys { .. })).count()
+        };
+        assert_eq!(copies("Duplicate essay.txt"), 1);
+        assert!(copies("Make two copies of essay.txt") > 1);
+    }
+
+    #[test]
+    fn the_copy_is_renamed_and_not_the_original() {
+        let e = |id, name: &str| Element { id, role: "row".into(), name: name.into(), enabled: true, ..Default::default() };
+        let s = Screen { app_id: "com.apple.finder".into(), elements: vec![e(1, "essay.txt · Today"), e(2, "essay copy.txt · Today")], ..Default::default() };
+        let name = |id, goal: &str| uncalled_for(&Action::SetText { id, text: "old.txt".into() }, goal, &s);
+        assert!(name(1, "Make a copy of essay.txt called old.txt").unwrap().contains("The copy is 2"));
+        assert_eq!(name(2, "Make a copy of essay.txt called old.txt"), None);
+        assert_eq!(name(1, "Rename essay.txt to old.txt"), None);
     }
 
     #[test]
