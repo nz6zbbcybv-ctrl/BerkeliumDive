@@ -85,7 +85,7 @@ impl Screen {
                 Some(s) => { s.1 += 1; s.1 }
                 None => { seen.push((key, 1)); 1 }
             };
-            let listed = matches!(e.role.as_str(), "row" | "file" | "cell" | "link" | "button" | "image" | "menu item") || (e.role == "text" && !asks);
+            let listed = matches!(e.role.as_str(), "row" | "file" | "cell" | "link" | "button" | "image" | "menu item") || (matches!(e.role.as_str(), "text" | "words") && !asks);
             if listed && n > LISTED && e.value != "selected" {
                 cut.push((e, key));
             }
@@ -156,11 +156,11 @@ const KEYPAD: &[&str] = &[
     "Delete", "Percent", "Change Sign",
 ];
 
-/// Screens up to this many characters are never cut. About 1,500 words' worth
+/// Screens up to this many characters are never cut. About 900 words' worth
 /// of reading for the model.
-const ROOMY: usize = 6000;
+const ROOMY: usize = 3500;
 /// How many of one kind of control are listed on a screen that is too long.
-const LISTED: usize = 40;
+const LISTED: usize = 16;
 /// How much of a document the model is shown.
 pub const PAGE: usize = 4000;
 
@@ -294,7 +294,7 @@ mod tests {
         let b = s.brief("Select my passport");
         assert!(b.contains("150 row \"Passport scan.pdf\"") && b.contains("201 button"));
         assert!(!b.contains("\n120 row"));
-        assert!(b.contains("(and 159 more of the 200 rows here, not listed)"), "{b}");
+        assert!(b.contains("(and 183 more of the 200 rows here, not listed)"), "{b}");
         assert!(b.len() < s.describe().len() / 2);
         assert_eq!(s.brief("List every file"), s.describe());
     }

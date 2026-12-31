@@ -18,12 +18,12 @@ It tries to get online from inside the lock four different ways and shows you th
 
 | | Berkelium Dive | ChatGPT Skydive |
 |---|---|---|
-| Where your screen goes | Nowhere. It reads control names on your Mac and takes no pictures | Live video of your desktop, streamed to OpenAI |
+| Where your screen goes | Nowhere. It reads control names on your Mac. Pictures are off unless you turn them on, and never leave memory | Live video of your desktop, streamed to OpenAI |
 | Usage limits | None | [About 5 hours a week](https://pcworld.com/article/3313128/chatgpts-new-skydive-voice-controls-chew-through-a-weeks-usage-in-hours.html) on the $100 plan |
 | Model | Yours to choose | OpenAI's |
 | Source code | Public | Closed |
 | Harder, unfamiliar tasks | **Weaker** | **Stronger** |
-| Apps that draw their own controls | **Mostly can't use them** | Can see them |
+| Apps that draw their own controls | **Weaker.** Can click words it reads, if you turn that on | Can see them |
 
 ## Why it feels quick
 
@@ -78,7 +78,7 @@ It never touches password fields or password managers. Moving the mouse, clickin
 
 ## What it can't do
 
-- **See pictures.** Games, design canvases and apps with poor accessibility support are mostly out of reach.
+- **Understand pictures.** Some apps, such as games and design canvases, don't name their controls. Turn on **Read apps with unnamed buttons** in settings and it can read and click the *words* in their window, using Apple's on-device text reader. It still can't recognise icons or photos. This is new and hasn't been proven on real apps. It needs macOS 14 and the Screen Recording permission.
 - **Match a frontier model.** Long or unusual tasks will fail more often.
 - **Keep other apps offline.** The lock covers Berkelium Dive. If you ask it to use your browser, the browser is still online.
 - **Understand risky buttons in every language.** Its word lists are English. Buttons in other scripts always ask, which is safe but slow.
@@ -95,7 +95,7 @@ Measured on an M4 Max with 64 GB while other apps were running, version 0.1:
 | Whole tasks in two simulated apps | 11 of 11 | 10 of 11 |
 | Single decisions on made-up screens, some hostile | 30 of 30 | 28 of 30 |
 | Thinking time per step, small window | about 0.5 s | about 1.3 s |
-| First step on a very crowded window | 2 to 7 s | up to 19 s |
+| Single decisions on very crowded made-up screens | 1.4 s | not measured since |
 | Answer to a question it thought about while you typed | 0.02 s | not measured |
 
 **Trust the second row most.** Failures in the other rows were studied and fixed, so those numbers flatter Berkelium Dive. The second row counts two sets of eight tasks the first time each was run. The 14B's run ended early in the first row because time ran out. The first two rows were measured before the latest speed work and haven't been repeated since.

@@ -64,6 +64,7 @@ struct Settings: View {
             } footer: { Text("Tap the shortcut to type. Hold it to talk.").foregroundStyle(.secondary) }
             Section {
                 Toggle(isOn: $engine.speaks) { Text("Say it when done"); Text("Spoken on this Mac by \(engine.speaker.name).") }
+                Toggle(isOn: $engine.eyes) { Text("Read apps with unnamed buttons"); Text(engine.eyes && !engine.eyesAllowed ? "Allow Screen Recording in System Settings, then reopen Berkelium Dive." : "Reads the words in a picture of the app’s window. The picture never leaves memory.") }
                 Picker("Pointer speed", selection: $engine.pace) {
                     Text("Easy to follow").tag(300)
                     Text("Fast").tag(120)
@@ -78,7 +79,7 @@ struct Settings: View {
                 } label: { Text("History"); Text("Every action, kept only on this Mac.") }
             }
         }
-        .formStyle(.grouped).frame(width: 480, height: 520)
+        .formStyle(.grouped).frame(width: 480, height: 580)
     }
     private var lock: String {
         switch engine.lock {

@@ -1,5 +1,6 @@
 use crate::ax::{as_nodes, as_rect, as_text, Node};
-use crate::input::{press, type_text, Watch};
+use crate::eyes::{self, Sight};
+use crate::input::{click, press, type_text, Watch};
 use core_foundation::array::CFArray;
 use core_foundation::string::CFString;
 use core_graphics::geometry::CGRect;
@@ -21,6 +22,8 @@ pub struct MacDesktop {
     /// The app being worked in. Berkelium Dive's own window never counts.
     pid: Option<i32>,
     nodes: Vec<Node>,
+    /// Words read from a picture, numbered on from the controls.
+    sights: Vec<Sight>,
     watch: Watch,
     names: CFArray<CFString>,
     inner: CFArray<CFString>,
@@ -63,6 +66,7 @@ impl MacDesktop {
         MacDesktop {
             pid: None,
             nodes: vec![],
+            sights: vec![],
             watch: Watch::start(),
             names: CFArray::from_CFTypes(&names.map(CFString::from_static_string)),
             inner: CFArray::from_CFTypes(&["AXRole", "AXSubrole", "AXValue", "AXDescription", "AXChildren"].map(CFString::from_static_string)),
@@ -131,6 +135,11 @@ impl MacDesktop {
         Ok(screen)
     }
 
+    fn sight(&self, id: u32) -> Option<&Sight> {
+        // One number goes to the heading above them.
+        (id as usize).checked_sub(self.nodes.len() + 2).and_then(|i| self.sights.get(i))
+    }
+
     /// The control with this id, if it is still what the person or model saw.
     fn same(&self, id: u32, seen: &Screen) -> Result<&Node, String> {
         let gone = || "That control changed or is gone.".to_string();
@@ -195,12 +204,16 @@ impl MacDesktop {
 impl Desktop for MacDesktop {
     fn look(&mut self) -> Result<Screen, String> {
         // `settle` has usually just read it.
-        if let Some((at, screen)) = self.recent.take() {
-            if at.elapsed() < Duration::from_millis(250) {
-                return Ok(screen);
-            }
-        }
-        self.read()
+        let mut screen = match self.recent.take() {
+            Some((at, screen)) if at.elapsed() < Duration::from_millis(250) => screen,
+            _ => self.read()?,
+        };
+        self.sights = match self.pid {
+            Some(pid) if eyes::wanted(&screen) => eyes::read(pid),
+            _ => vec![],
+        };
+        eyes::add(&mut screen, self.nodes.len() as u32 + 1, &self.sights);
+        Ok(screen)
     }
 
     fn act(&mut self, action: &Action, seen: &Screen) -> Result<(), String> {
@@ -224,6 +237,18 @@ impl Desktop for MacDesktop {
         }
         let app = Node::app(pid);
         match action {
+            Action::Click { id } if self.sight(*id).is_some() => {
+                let was = self.sight(*id).expect("just checked").clone();
+                if seen.element(*id).is_none_or(|e| e.name != was.text) {
+                    return Err("That control changed or is gone.".into());
+                }
+                app.set_flag("AXFrontmost", true);
+                let now = eyes::still_there(&was, &eyes::read(pid)).ok_or("Those words moved or are gone.")?;
+                if self.watch.touched() {
+                    return Err("You took over before I clicked.".into());
+                }
+                click(pid, now.x + now.w / 2., now.y + now.h / 2.)
+            }
             Action::Click { id } => {
                 let node = self.same(*id, seen)?;
                 let role = &seen.element(*id).expect("checked by same").role;
@@ -434,6 +459,11 @@ impl Desktop for MacDesktop {
     }
 
     fn place(&self, action: &Action, _: &Screen) -> Option<[f64; 4]> {
+        if let Action::Click { id } = action {
+            if let Some(s) = self.sight(*id) {
+                return Some([s.x, s.y, s.w, s.h]);
+            }
+        }
         let node = match action {
             Action::Click { id } | Action::SetText { id, .. } | Action::ReplaceText { id, .. } | Action::MoveFile { id, .. } | Action::Scroll { id, .. } => self.nodes.get((*id as usize).checked_sub(1)?)?.clone(),
             Action::ChooseMenu { path } => Node::app(self.pid?).node("AXMenuBar")?.nodes("AXChildren").into_iter().find(|m| plain(&m.text("AXTitle")) == plain(&path[0]))?,

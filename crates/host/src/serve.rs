@@ -29,6 +29,12 @@ enum Command {
     Hint { goal: String },
     /// How long the pointer is shown before each action, in milliseconds.
     Pace { millis: u64 },
+    /// Whether apps that name nothing may be read from a picture of their window.
+    Eyes {
+        on: bool,
+        #[serde(default)]
+        ask: bool,
+    },
     Verify,
     ChooseModel { path: PathBuf },
     RequestAccess,
@@ -101,6 +107,7 @@ pub fn serve() {
                 }
                 emit_as("status", json!({
                     "accessibility": berkelium_mac::allowed(false),
+                    "eyes": berkelium_mac::eyes::allowed(false),
                     "models": found,
                     "model": model,
                     "idle_minutes": IDLE_MINUTES,
@@ -158,6 +165,12 @@ pub fn serve() {
                     let _ = std::fs::write(folder().join("model"), path.to_string_lossy().as_bytes());
                     model = Some(path.clone());
                     let _ = work.send(Work::Model(path));
+                }
+            }
+            Command::Eyes { on, ask } => {
+                berkelium_mac::eyes::turn(on);
+                if on && ask {
+                    berkelium_mac::eyes::allowed(true);
                 }
             }
             Command::RequestAccess => {

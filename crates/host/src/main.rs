@@ -50,6 +50,9 @@ impl Session for Terminal {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // In a terminal, apps that name nothing are read from a picture only if asked.
+    #[cfg(target_os = "macos")]
+    berkelium_mac::eyes::turn(std::env::var_os("BERKELIUM_EYES").is_some());
     if let Err(e) = berkelium_lock::engage() {
         eprintln!("{e}");
         std::process::exit(2);

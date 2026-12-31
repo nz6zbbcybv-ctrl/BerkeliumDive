@@ -60,6 +60,14 @@ const VAULTS: &[&str] = &[
     "com.dashlane.", "com.lastpass.", "org.keepassxc.",
 ];
 
+pub fn keeps_passwords(app: &str) -> bool {
+    is(app, VAULTS)
+}
+/// An everyday Apple app that names its own controls.
+pub fn is_quiet(app: &str) -> bool {
+    is(app, QUIET)
+}
+
 fn is(app: &str, list: &[&str]) -> bool {
     list.iter().any(|a| if a.ends_with('.') { app.starts_with(a) } else { app == *a })
 }

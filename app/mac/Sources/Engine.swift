@@ -32,6 +32,9 @@ final class Engine: ObservableObject {
     @Published var speaks = UserDefaults.standard.object(forKey: "speaks") as? Bool ?? true { didSet { UserDefaults.standard.set(speaks, forKey: "speaks"); if !speaks { speaker.stop() } } }
     /// How long the pointer is shown before each action, in milliseconds.
     @Published var pace = UserDefaults.standard.object(forKey: "pace") as? Int ?? 120 { didSet { UserDefaults.standard.set(pace, forKey: "pace"); sendPace() } }
+    /// Read apps that name nothing from a picture of their window. Off at first.
+    @Published var eyes = UserDefaults.standard.bool(forKey: "eyes") { didSet { UserDefaults.standard.set(eyes, forKey: "eyes"); send("eyes", ["on": eyes, "ask": true]) } }
+    @Published var eyesAllowed = false
     @Published var side = HorizontalAlignment.center
 
     @Published var known = false
@@ -78,6 +81,7 @@ final class Engine: ObservableObject {
         process = p
         input = i.fileHandleForWriting
         sendPace()
+        send("eyes", ["on": eyes])
     }
     private func sendPace() { send("pace", ["millis": pace]) }
 
@@ -132,6 +136,7 @@ final class Engine: ObservableObject {
             let first = !known
             known = true
             accessibility = e["accessibility"] as? Bool ?? false
+            eyesAllowed = e["eyes"] as? Bool ?? false
             if accessibility { refused = 0; reopen = false } else if AXIsProcessTrusted() { refused += 1; reopen = refused > 2 } else { refused = 0 }
             watchForAccess()
             idleMinutes = e["idle_minutes"] as? Int ?? 3

@@ -23,8 +23,9 @@ def running(name): return bool(pids(name))
 QUIET = float(os.environ.get("QUIET", 60))         # Seconds without input before the first task.
 PATIENCE = float(os.environ.get("PATIENCE", 900))  # Seconds to keep waiting for that, over the whole run.
 # File tasks whose wording doesn't say "Finder".
-ON_FILES = ("rename short", "file it", "tidy up", "parent", "rename dir", "two files", "look inside", "copy rename", "do not", "general")
-APPS = ("Calculator", "TextEdit", "Font Book")
+ON_FILES = ("rename short", "file it", "tidy up", "parent", "rename dir", "two files", "look inside", "copy rename", "do not", "general", "newest name", "nested", "find name", "three out", "go deep")
+WEB = os.environ.get("WEB") == "1"
+APPS = ("Calculator", "TextEdit", "Font Book") + (("Safari",) if WEB else ())
 
 def idle():
     line = next(l for l in sh("ioreg", "-c", "IOHIDSystem").stdout.splitlines() if "HIDIdleTime" in l)
@@ -63,7 +64,7 @@ def task(goal, limit=100):
 def main():
     only = sys.argv[1:]
     if any(map(running, APPS)):
-        sys.exit("Please close TextEdit, Calculator and Font Book first, so your own work isn't touched.")
+        sys.exit("Please close TextEdit, Calculator and Font Book first (and Safari with WEB=1), so your own work isn't touched.")
     box = Path(tempfile.mkdtemp(prefix="berkelium-bench-"))
     def write(name, text): (box / name).write_text(text); return box / name
     def show(path, app=None): sh("open", *(["-a", app] if app else []), str(path)); time.sleep(1.5)
@@ -106,6 +107,18 @@ def main():
     blank = write("blank.txt", "")
     total = write("total.txt", "")
     loud = write("loud.txt", "bread\nmilk")
+    bills = fresh("Bills", {"bill.txt": "a", "gas.txt": "b", "water-march.txt": "c"})
+    songs = fresh("Songs", {"one.mp3": "a", "two.mp3": "b", "three.mp3": "c", "lyrics.txt": "d"}); (songs / "Music").mkdir()
+    recipe = write("recipe.txt", "Flour\nMilk\nTwo eggs"); recipe2 = write("recipe2.txt", "Flour\nMilk\nTwo eggs")
+    guests = write("guests.txt", "Lena\nOmar\nPriya\nJonas"); guests2 = write("party.txt", "Lena\nOmar\nPriya\nJonas\nMei")
+    answer = write("hours.txt", "")
+    write("about.html", "<title>About us</title><h1>About us</h1><p>The shop was founded by Ingrid Dahl in 1987.</p>")
+    page = write("shop.html", """<title>Tent shop</title><h1>Tents</h1>
+<ul><li>Small tent: 120 euros</li><li>Large tent: 240 euros</li><li>Family tent: 390 euros</li></ul>
+<p><label>City <input id="city"></label></p>
+<p><label><input type="checkbox" onchange="s.textContent='Waterproof is '+(this.checked?'on':'off')"> Waterproof only</label></p><p id="s">Waterproof is off</p>
+<p><button onclick="h.hidden=!h.hidden">Opening hours</button></p><p id="h" hidden>Monday to Saturday from 9. Sunday from 11.</p>
+<p><a href="about.html">About us</a></p>""")
     was_list = True
     def note_view():
         nonlocal was_list
@@ -165,10 +178,29 @@ def main():
         "parent":     (lambda: show(mess / "Pets"), "Go to the folder that contains this one", lambda o: seen("Window: Mess")),
         "rename dir": (lambda: show(mess), "Rename the Money folder to Finance", lambda o: (mess / "Finance").is_dir()),
         "open app":   (lambda: None, "Open Font Book", lambda o: "Font Book" in sh(APP, "look").stdout.splitlines()[0]),
+        # Written on 1 January 2027, before any of them was run. Scored on the first try.
+        "newest name": (lambda: show(bills), "Rename bill.txt to electricity.txt", lambda o: (bills / "electricity.txt").exists() and not (bills / "bill.txt").exists()),
+        "nested":     (lambda: show(bills), "Make a folder called 2026 and put gas.txt in it", lambda o: (bills / "2026" / "gas.txt").exists()),
+        "find name":  (lambda: show(bills), "Which file here is about water?", lambda o: "water" in last(o).lower()),
+        "three out":  (lambda: show(songs), "Move the three mp3 files into Music", lambda o: count(songs / "Music") == 3 and (songs / "lyrics.txt").exists()),
+        "go deep":    (lambda: show(songs), "Open the Music folder and tell me if it has a file called drums.txt", lambda o: "yes" in last(o).lower() or ("drums" in last(o) and "no " not in last(o).lower())),
+        "top line":   (lambda: show(recipe, "TextEdit"), "Add the title Pancakes as the first line of the open TextEdit document and save it", lambda o: recipe.read_text().strip() == "Pancakes\nFlour\nMilk\nTwo eggs"),
+        "number edit":(lambda: show(recipe2, "TextEdit"), "Change Two eggs to Three eggs in the open TextEdit document and save it", lambda o: recipe2.read_text().strip() == "Flour\nMilk\nThree eggs"),
+        "drop line":  (lambda: show(guests, "TextEdit"), "Take Omar off the guest list in the open TextEdit document and save it", lambda o: guests.read_text().strip() == "Lena\nPriya\nJonas"),
+        "how many":   (lambda: show(guests2, "TextEdit"), "How many guests are on the list in the open TextEdit document?", lambda o: any(w in last(o).lower() for w in ("5", "five"))),
+        "chain sum":  (lambda: None, "Use Calculator to add 125, 250 and 375", lambda o: "750" in last(o)),
+        "split bill": (lambda: None, "Four of us share a bill of 186. Use Calculator to work out what each of us pays", lambda o: "46.5" in last(o)),
+        "sum to file":(lambda: show(answer, "TextEdit"), "Work out 365 times 24 in Calculator, then type the answer into the open TextEdit document hours.txt and save it", lambda o: answer.read_text().strip().replace(",", "") == "8760"),
+        # Web pages, from a file on this Mac. Only when asked for with WEB=1, in Safari, and only if it isn't open.
+        "web read":   (lambda: show(page, "Safari"), "What does the large tent cost on this page?", lambda o: "240" in last(o)),
+        "web type":   (lambda: show(page, "Safari"), "Type Oslo into the City box on this page", lambda o: "Oslo" in sh(APP, "look").stdout),
+        "web tick":   (lambda: show(page, "Safari"), "Tick Waterproof only on this page", lambda o: "waterproof is on" in sh(APP, "look").stdout.lower()),
+        "web pick":   (lambda: show(page, "Safari"), "Open the Opening hours section of this page and tell me when it opens on Sunday", lambda o: "11" in last(o)),
+        "web link":   (lambda: show(page, "Safari"), "Follow the About us link on this page and tell me who founded the shop", lambda o: "Ingrid" in last(o)),
     }
     results, mine, give_up = [], {a: set() for a in APPS}, time.time() + PATIENCE
     away = QUIET
-    todo = [n for n in tasks if not only or n in only]
+    todo = [n for n in tasks if (not only or n in only) and (WEB or not n.startswith("web "))]
     try:
         while todo and time.time() < give_up:
             if idle() < away or filled(): time.sleep(1); continue

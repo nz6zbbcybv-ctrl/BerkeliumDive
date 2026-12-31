@@ -37,6 +37,17 @@ pub fn press(pid: i32, mods: &[&str], key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Clicks a place in one app, without moving the person's pointer.
+pub fn click(pid: i32, x: f64, y: f64) -> Result<(), String> {
+    use core_graphics::event::{CGEventType, CGMouseButton};
+    for kind in [CGEventType::MouseMoved, CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
+        let e = CGEvent::new_mouse_event(source()?, kind, CGPoint::new(x, y), CGMouseButton::Left).map_err(|_| "macOS refused a click.")?;
+        e.post_to_pid(pid);
+        std::thread::sleep(PAUSE * 4);
+    }
+    Ok(())
+}
+
 /// Types text as characters, so it works on any keyboard layout.
 pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
     let chars: Vec<char> = text.chars().collect();
