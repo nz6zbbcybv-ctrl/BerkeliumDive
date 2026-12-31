@@ -4,7 +4,7 @@ use crate::action::{answer, sum, Action, Step};
 use crate::log::Log;
 use crate::prompt;
 use crate::invented::invented;
-use crate::risk::{assess, file_name, Risk};
+use crate::risk::{described, strays, assess, file_name, Risk};
 use crate::screen::{changes, clean, is_question, lines, Screen};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -100,6 +100,9 @@ impl Agent<'_> {
         let mut last: Option<(Action, Screen)> = None;
         let mut asked = false;
         let mut permitted = false;
+        let mut strayed = false;
+        let mut counted = false;
+        let mut moved = false;
         let mut wrote = false;
         let mut checked = false;
         let mut done: Vec<String> = Vec::new();
@@ -186,6 +189,13 @@ impl Agent<'_> {
                     last = None;
                     continue;
                 }
+                // "Moved all three" after two.
+                Action::Done { .. } if moved && !counted && !described(goal, &screen).is_empty() => {
+                    counted = true;
+                    history.push(format!("Not finished yet: still in this window and not moved: {}. Move those too if the goal is about them, then use done.", described(goal, &screen).iter().take(12).map(|f| clean(f, 60)).collect::<Vec<_>>().join(", ")));
+                    last = None;
+                    continue;
+                }
                 Action::Done { message } if !saved && wants_saving(goal) => {
                     return Ok(Outcome::Done { message: format!("{message} I haven’t saved it, though.") });
                 }
@@ -215,6 +225,15 @@ impl Agent<'_> {
                     continue;
                 }
                 _ => {}
+            }
+
+            if let Some(problem) = strays(&step.action, goal, &screen).filter(|_| !strayed) {
+                strayed = true;
+                self.log.write("refused", &problem);
+                history.push(problem);
+                not = matches!(step.action, Action::OpenApp { .. }).then(|| step.action.clone());
+                last = None;
+                continue;
             }
 
             // The text is as they wanted it, and saved if that was asked for.
@@ -320,6 +339,7 @@ impl Agent<'_> {
             match &result {
                 Ok(()) => {
                     saved = saves(&step.action) || (saved && !matches!(step.action, Action::SetText { .. } | Action::ReplaceText { .. }));
+                    moved |= matches!(step.action, Action::MoveFile { .. });
                     wrote |= matches!(step.action, Action::SetText { .. } | Action::ReplaceText { .. });
                     done.push(what.clone());
                     pending = Some(what);
@@ -417,13 +437,16 @@ fn uncalled_for(action: &Action, goal: &str, screen: &Screen) -> Option<String> 
         _ => false,
     };
     let nothing_chosen = screen.app_id == "com.apple.finder" && !screen.elements.iter().any(|e| e.value == "selected");
+    let waiting = screen.app_id == "com.apple.finder" && screen.elements.iter().any(|e| e.focused && e.role == "field" && e.name != "Search");
+    if waiting && matches!(action, Action::PressKeys { keys } if matches!(crate::action::parse_keys(keys), Some((m, k)) if m == ["cmd"] && k == "d")) {
+        return Some("The copy is already made. Its name field is waiting: if the goal gives it a name, use set_text on the field where the cursor is. If not, use done.".into());
+    }
     if let Action::PressKeys { keys } = action {
         if nothing_chosen && matches!(crate::action::parse_keys(keys), Some((m, k)) if m == ["cmd"] && ["d", "o", "c"].contains(&k.as_str())) {
             return Some("No file is selected yet. Click the file first, then press the keys.".into());
         }
     }
     if folder {
-        let waiting = screen.app_id == "com.apple.finder" && screen.elements.iter().any(|e| e.focused && e.role == "field" && e.name != "Search");
         return waiting
             .then(|| "The folder is already made. Its name field is waiting: use set_text on the field where the cursor is. If it needs no name, press return.".into());
     }
@@ -487,6 +510,15 @@ fn aim(action: &mut Action, screen: &Screen) {
             *id = file.id;
         }
     };
+    // The row of a name being typed is blank. The field in it is meant.
+    if let Action::SetText { id, .. } = action {
+        if screen.element(*id).is_some_and(|e| matches!(e.role.as_str(), "row" | "image") && e.name.is_empty()) {
+            if let Some(f) = screen.elements.iter().find(|e| e.focused && e.role == "field" && e.name != "Search") {
+                *id = f.id;
+                return;
+            }
+        }
+    }
     match action {
         Action::Click { id } | Action::SetText { id, .. } => fix(id),
         Action::MoveFile { id, into } => { fix(id); fix(into) }

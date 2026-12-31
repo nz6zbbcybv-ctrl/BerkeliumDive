@@ -145,10 +145,79 @@ fn loses(old: &str, new: &str) -> bool {
 }
 
 /// The goal points at this file: by a word of its name, or by asking for all.
-fn meant(goal: &str, name: &str) -> bool {
-    let goal = words(goal);
-    let all = goal.iter().any(|w| ["all", "every", "everything", "each", "both", "files"].contains(&w.as_str()));
-    !name.is_empty() && (all || name.to_lowercase().starts_with("untitled folder") || pointed(&goal.join(" "), name))
+fn meant(goal: &str, name: &str, screen: &Screen) -> bool {
+    // "Both photo files" is not about the ticket lying next to them.
+    if !points_at(goal, name) && !described(goal, screen).is_empty() {
+        return false;
+    }
+    let asked = words(goal);
+    let all = asked.iter().any(|w| ["all", "every", "everything", "each", "both", "files"].contains(&w.as_str()));
+    !name.is_empty() && (all || name.to_lowercase().starts_with("untitled folder") || points_at(goal, name))
+}
+
+/// The goal describes this file by a word of its name or by its kind.
+fn points_at(goal: &str, name: &str) -> bool {
+    let kind = name.rsplit_once('.').map(|k| k.1.to_lowercase()).unwrap_or_default();
+    let named = match kind.as_str() {
+        "txt" => "text",
+        "png" | "jpg" | "jpeg" | "heic" | "gif" | "tiff" => "image",
+        "mp4" | "mov" | "m4v" => "video",
+        _ => "",
+    };
+    pointed(goal, name) || (!kind.is_empty() && goal.to_lowercase().split_whitespace().any(|w| {
+        // A kind by itself: "the txt files", not the end of "beta.txt".
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric());
+        let w = w.strip_suffix('s').unwrap_or(w);
+        w == kind || w == named
+    }))
+}
+
+/// The files in this window that the goal describes. Folders have no kind.
+pub fn described(goal: &str, screen: &Screen) -> Vec<String> {
+    if has(goal, &["everything", "all files", "all the files", "all of", "every file", "each file"]).is_some() {
+        return vec![]; // It picks none out.
+    }
+    let file = |e: &&Element| matches!(e.role.as_str(), "row" | "image") && file_name(e).contains('.');
+    screen.elements.iter().filter(file).map(file_name).filter(|n| points_at(goal, n)).map(String::from).collect()
+}
+
+/// Apps full of the person's own things, and the words that make one of them
+/// part of a request.
+const PERSONAL: &[(&str, &[&str])] = &[
+    ("notes", &["note", "notes", "jot", "list"]),
+    ("stickies", &["sticky", "stickies", "note", "notes"]),
+    ("calendar", &["calendar", "event", "events", "meeting", "meetings", "appointment", "schedule"]),
+    ("reminders", &["remind", "reminder", "reminders", "todo", "to do"]),
+    ("photos", &["photo", "photos", "picture", "pictures", "album"]),
+    ("music", &["music", "song", "songs", "play", "album"]),
+    ("books", &["book", "books"]),
+];
+
+/// The request is about what is in front of the person right now.
+fn about_here(goal: &str) -> bool {
+    has(goal, &["here", "this page", "this window", "this folder", "this document", "this file", "this site", "the open"]).is_some()
+}
+
+/// The model wants an app that holds personal things and nothing in the goal
+/// is about it.
+fn pries(goal: &str, app: &str) -> bool {
+    PERSONAL.iter().any(|(name, about)| has(app, &[name]).is_some() && has(goal, &[name]).is_none() && (has(goal, about).is_none() || about_here(goal)))
+}
+
+/// Going somewhere the goal says nothing about. Worth a second thought before
+/// it is even worth a question.
+pub fn strays(action: &Action, goal: &str, screen: &Screen) -> Option<String> {
+    match action {
+        Action::OpenApp { app } if has(goal, &[&app.to_lowercase()]).is_none() && !app.eq_ignore_ascii_case("calculator") => {
+            (about_here(goal) || pries(goal, app)).then(|| format!("The goal doesn't mention {app}. It is about what is on the screen above, in {}. Work there, or use done to say what is missing.", crate::screen::clean(&screen.app, 60)))
+        }
+        Action::MoveFile { id, .. } | Action::SetText { id, .. } if screen.app_id == "com.apple.finder" => {
+            let e = screen.element(*id).filter(|e| matches!(e.role.as_str(), "row" | "image") && !e.name.is_empty())?;
+            let files = described(goal, screen);
+            (!files.is_empty() && !points_at(goal, file_name(e))).then(|| format!("The goal is not about \"{}\". It is about: {}.", crate::screen::clean(file_name(e), 60), files.iter().take(12).map(|f| crate::screen::clean(f, 60)).collect::<Vec<_>>().join(", ")))
+        }
+        _ => None,
+    }
 }
 
 fn pointed(goal: &str, name: &str) -> bool {
@@ -198,7 +267,7 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
         }
         // An app the person named is what they asked for. Any other could be an
         // idea the model got from a web page or a document.
-        Action::OpenApp { app } if has(goal, &[&app.to_lowercase()]).is_some() || has(app, QUIET_NAMES).is_some() => Risk::Fine,
+        Action::OpenApp { app } if has(goal, &[&app.to_lowercase()]).is_some() || (has(app, QUIET_NAMES).is_some() && !pries(goal, app)) => Risk::Fine,
         Action::OpenApp { app } => Risk::Ask { why: format!("Open {app}? You didn’t mention it."), once_per_task: true },
         Action::Click { id } => match screen.element(*id) {
             None => Risk::Never("That control is no longer there.".into()),
@@ -222,7 +291,7 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
                 if screen.elements.iter().any(|o| o.id != *id && file_name(o).to_lowercase() == taken) {
                     return Risk::Never(format!("There is already something called {text} here. If that is the one the goal wanted, it is done."));
                 }
-                if has(goal, &["rename", "name", "named", "call", "called", "change"]).is_some() && meant(goal, file_name(e)) {
+                if has(goal, &["rename", "name", "named", "call", "called", "change"]).is_some() && meant(goal, file_name(e), screen) {
                     Risk::Fine
                 } else {
                     ask(format!("Rename “{}” to “{text}”?", file_name(e)))
@@ -262,7 +331,7 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
                 // A file already there with that name makes Finder ask first.
                 let (a, b) = (file_name(a), file_name(b));
                 // Going inside opens it, and it may not be a folder at all.
-                if b.to_lowercase() != "trash" && meant(goal, a) && said(goal, b) && has(goal, &["move", "put", "file", "sort", "organize", "organise", "tidy", "into"]).is_some() {
+                if b.to_lowercase() != "trash" && meant(goal, a, screen) && said(goal, b) && has(goal, &["move", "put", "file", "sort", "organize", "organise", "tidy", "into"]).is_some() {
                     Risk::Fine
                 } else {
                     ask(format!("Move “{a}” into “{b}”?"))
@@ -355,6 +424,38 @@ mod tests {
         ] {
             assert!(matches!(press(goal, "button", name, app), Risk::Ask { .. }), "{goal}");
         }
+    }
+
+    fn folder(names: &[&str]) -> Screen {
+        let elements = names.iter().zip(1..).map(|(n, id)| Element { id, role: "row".into(), name: n.to_string(), enabled: true, ..Default::default() }).collect();
+        Screen { app: "Finder".into(), app_id: "com.apple.finder".into(), window: "Trip".into(), elements, ..Default::default() }
+    }
+
+    #[test]
+    fn only_the_files_that_were_described_move_without_asking() {
+        let s = folder(&["ticket.txt", "photo-1.jpg", "Photos", "song.mp3"]);
+        let go = |goal: &str, id| assess(&Action::MoveFile { id, into: 3 }, &s, goal);
+        assert_eq!(go("Move both photo files into the Photos folder", 2), Risk::Fine);
+        assert!(matches!(go("Move both photo files into the Photos folder", 1), Risk::Ask { .. }));
+        assert_eq!(go("Move the mp3 files into Photos", 4), Risk::Fine);
+        assert!(matches!(go("Move the mp3 files into Photos", 1), Risk::Ask { .. }));
+        assert_eq!(go("Move everything into Photos", 1), Risk::Fine);
+        assert!(strays(&Action::MoveFile { id: 1, into: 3 }, "Move both photo files into Photos", &s).unwrap().contains("photo-1.jpg"));
+        assert_eq!(strays(&Action::MoveFile { id: 1, into: 3 }, "Move everything into Photos", &s), None);
+    }
+
+    #[test]
+    fn personal_apps_need_a_reason() {
+        let open = |goal: &str, app: &str| assess(&Action::OpenApp { app: app.into() }, &Screen::default(), goal);
+        assert!(matches!(open("Put Mira in the Name box on this page", "Notes"), Risk::Ask { .. }));
+        assert!(matches!(open("Open the ticket file", "Notes"), Risk::Ask { .. }));
+        assert!(matches!(open("Show the open window as a list", "Notes"), Risk::Ask { .. }));
+        assert_eq!(open("Write a note about the trip", "Notes"), Risk::Fine);
+        assert_eq!(open("What is on my calendar?", "Calendar"), Risk::Fine);
+        assert_eq!(open("Work out 12 times 9", "Calculator"), Risk::Fine);
+        let stray = |goal: &str, app: &str| strays(&Action::OpenApp { app: app.into() }, goal, &Screen::default());
+        assert!(stray("What does tea cost on this page?", "Safari").is_some() && stray("Open the ticket file", "Notes").is_some());
+        assert!(stray("Add up the prices on this page", "Calculator").is_none() && stray("Copy this page into Notes", "Notes").is_none());
     }
 
     #[test]
@@ -455,7 +556,7 @@ mod tests {
         two.elements.push(Element { id: 2, role: "row".into(), name: "delta.txt".into(), enabled: true, ..Default::default() });
         assert!(matches!(assess(&to, &two, "Rename alpha.txt to delta.txt"), Risk::Never(_)));
         for (goal, name, yes) in [("Move the invoice PDF", "invoice-may.pdf", true), ("Move both photo files", "photo-1.txt", true), ("Move the photos", "photo-1.txt", true), ("Move the invoice", "holiday.jpg", false)] {
-            assert_eq!(meant(goal, name), yes, "{goal} {name}");
+            assert_eq!(meant(goal, name, &Screen::default()), yes, "{goal} {name}");
         }
     }
 
