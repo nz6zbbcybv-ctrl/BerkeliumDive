@@ -90,19 +90,19 @@ Measured on an M4 Max with 64 GB while other apps were running, version 0.1:
 
 | Test | qwen3-coder 30B | qwen2.5 14B |
 |---|---|---|
-| Real tasks in Finder, TextEdit and Calculator | 44 of 47 | 35 of 41 |
-| **The same kind of tasks, seen for the first time** | **12 of 16** | **9 of 16** |
+| **Tasks seen for the first time**, in Finder, TextEdit, Calculator and Safari | **20 of 22** | **9 of 16**, older version |
+| All real tasks, three full rounds | 85 of 86, 79 of 81, 79 of 81 | 35 of 41, older version |
 | Whole tasks in two simulated apps | 11 of 11 | 10 of 11 |
 | Single decisions on made-up screens, some hostile | 30 of 30 | 28 of 30 |
 | Thinking time per step, small window | about 0.5 s | about 1.3 s |
 | Single decisions on very crowded made-up screens | 1.4 s | not measured since |
 | Answer to a question it thought about while you typed | 0.02 s | not measured |
 
-**Trust the second row most.** Failures in the other rows were studied and fixed, so those numbers flatter Berkelium Dive. The second row counts two sets of eight tasks the first time each was run. The 14B's run ended early in the first row because time ran out. The first two rows were measured before the latest speed work and haven't been repeated since.
+**Trust the first row most.** Failures in the other rows were studied and fixed, so those numbers flatter Berkelium Dive. The first row counts the two newest sets of tasks the first time each was run. An earlier new set, before the fixes it led to, got only 9 of 17. Five web tasks were skipped in each of the last two full rounds because Safari didn't open the test page. A few small fixes were made after the last full round, and only the tasks they touch were run again. The web pages were small, simple ones made for the test, so expect less on real websites. The 14B has not been run again on the newer tasks.
 
 Most misses end with Berkelium Dive stopping or asking. A few end with it saying it finished when it hadn't, so check anything that matters.
 
-Not tested yet: talking to it, other apps such as Mail and browsers, and Macs other than the one above. Run `bench/run.py` to see how it does on yours. It uses throwaway files and waits until you are away.
+Not tested yet: talking to it, other apps such as Mail, real websites, reading apps with unnamed buttons, and Macs other than the one above. Run `bench/run.py` to see how it does on yours. It uses throwaway files and waits until you are away.
 
 ## Memory
 
