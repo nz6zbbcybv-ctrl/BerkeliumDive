@@ -258,7 +258,12 @@ def main():
             if wanted:
                 for n in range(12):
                     if sh(APP, "look").stdout.startswith(f"App: {wanted}\n"): break
-                    if n % 4 == 3: sh("open", "-a", wanted)
+                    if n % 4 == 3:
+                        # Safari sometimes starts with an empty Open panel. It is ours, so start again.
+                        for pid in mine[wanted] & pids(wanted) if wanted == "Safari" else (): sh("kill", pid)
+                        time.sleep(1)
+                        prepare()
+                        for a in APPS: mine[a] |= pids(a)
                     time.sleep(0.5)
                 else:
                     print(f"SKIP  {name}: {wanted} did not come to the front", flush=True)
