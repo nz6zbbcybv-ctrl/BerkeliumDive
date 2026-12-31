@@ -99,7 +99,7 @@ impl Agent<'_> {
         let mut allowed: HashSet<String> = HashSet::new();
         let mut last: Option<(Action, Screen)> = None;
         let mut asked = false;
-        let mut permitted = false;
+        let mut permitted = 0;
         let mut strayed = false;
         let mut counted = false;
         let mut moved = false;
@@ -206,15 +206,15 @@ impl Agent<'_> {
                 // Small models ask what the screen already tells them.
                 Action::AskUser { .. } if !asked && history.is_empty() => {
                     asked = true;
-                    permitted = true;
+                    permitted = 1;
                     history.push("You were about to ask the person something before trying anything. \"The open window\" and \"here\" mean the screen above. If the goal and the screen say enough, take the next step. Ask only for a detail that neither gives, such as an address.".into());
                     last = None;
                     continue;
                 }
                 // "Do you want me to look?" The goal already says so. Anything
                 // risky is asked about by the rules, not by the model.
-                Action::AskUser { question } if !permitted && seeks_leave(question) => {
-                    permitted = true;
+                Action::AskUser { question } if permitted < 3 && seeks_leave(question) => {
+                    permitted += 1;
                     not = Some(step.action.clone());
                     history.push("You were about to ask whether to do what the person already asked for. They want it. Take the next step, or if the screen above gives the answer, say it with done.".into());
                     last = None;
@@ -432,6 +432,9 @@ fn result(action: &Action, goal: &str, before: &Screen, after: &Screen) -> Optio
             Some("nothing happened, because no file is selected. Click the file first.".into())
         }
         Action::PressKeys { keys } if before.window == after.window && matches!(crate::action::parse_keys(keys), Some((m, k)) if m == ["cmd"] && (k == "a" || k == "c")) => {
+            if goal.to_lowercase().contains("calculator") && after.app_id != "com.apple.calculator" {
+                return Some("it worked, but copying isn't needed. You have read the numbers above, so use open_app to go to Calculator and press the whole sum there.".into());
+            }
             Some("it worked, though nothing on screen shows it. To change text, use set_text with the whole new text, or replace_text.".into())
         }
         // An untitled document opens a panel instead, which `changes` describes.
@@ -834,14 +837,14 @@ mod tests {
     }
 
     #[test]
-    fn asking_leave_for_what_was_asked_gets_one_second_thought() {
+    fn asking_leave_for_what_was_asked_gets_a_second_thought() {
         assert!(seeks_leave("Do you want me to look for drums.txt?") && seeks_leave("Should I open it?"));
         assert!(!seeks_leave("Which Anna?") && !seeks_leave("Should I use the red or the blue one?"));
         const LEAVE: &str = r#"{"note":"Ask","do":"ask_user","question":"Do you want me to look?"}"#;
         let (o, asked) = run_goal("Is there a drums file?", &mut document(), &[LEAVE, DONE]);
         assert!(matches!(o, Outcome::Done { .. }) && asked.is_empty());
-        // Asked again, the person hears it.
-        assert_eq!(run_goal("Is there a drums file?", &mut document(), &[LEAVE, LEAVE]).1.len(), 1);
+        // It is told a few times that the answer is yes. Then the person hears it.
+        assert_eq!(run_goal("Is there a drums file?", &mut document(), &[LEAVE, LEAVE, LEAVE, LEAVE]).1.len(), 1);
     }
 
     #[test]
