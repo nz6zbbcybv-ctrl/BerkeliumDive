@@ -1,0 +1,91 @@
+import SwiftUI
+
+/// First run, and whenever something Berkelium Dive needs has gone missing.
+struct Setup: View {
+    @ObservedObject var engine: Engine
+    let done: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 68, height: 68).accessibilityHidden(true)
+            Text("Set up Berkelium Dive").font(.system(size: 24, weight: .bold)).padding(.top, 10)
+            Text("Everything stays on this Mac.").foregroundStyle(.secondary).padding(.top, 4)
+            VStack(spacing: 12) {
+                row("cursorarrow.click.2", Setup.access, engine.reopen ? "Allowed. Berkelium Dive needs to reopen to use it." : "Lets Berkelium Dive read button names, click and type.", ok: engine.accessibility) {
+                    if engine.reopen { Button("Reopen") { engine.relaunch() } } else { Button("Allow") { engine.requestAccess() } }
+                }
+                row("mic.fill", "Microphone and speech", "Optional. Your voice stays on this Mac.", ok: engine.hearing) { Button("Allow") { engine.requestHearing() } }
+                row("cpu", "A model to think with", engine.models.isEmpty ? "Get one with Ollama or LM Studio, then look again." : engine.modelName, ok: !engine.models.isEmpty) { Button("Look again") { engine.send("status") } }
+            }.padding(.top, 24)
+            Spacer(minLength: 20)
+            HStack { Spacer(); Button("Done", action: done).buttonStyle(.borderedProminent).controlSize(.large).disabled(!engine.ready) }
+        }
+        .padding(24).frame(width: 520, height: 510)
+    }
+
+    /// macOS 27 gave this permission a new name.
+    static var access: String { if #available(macOS 27, *) { return "Device Control and Data Access" }; return "Accessibility" }
+
+    private func row<B: View>(_ symbol: String, _ title: String, _ note: String, ok: Bool, @ViewBuilder _ button: () -> B) -> some View {
+        HStack(spacing: 14) {
+            Image(systemName: symbol).font(.system(size: 17, weight: .medium)).foregroundStyle(.white).frame(width: 36, height: 36)
+                .background(Color(hex: 0x1466ff), in: RoundedRectangle(cornerRadius: 9, style: .continuous)).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 14, weight: .semibold))
+                Text(note).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            if ok { Image(systemName: "checkmark.circle.fill").font(.system(size: 20)).foregroundStyle(.green).accessibilityLabel("Ready") }
+            else { button().buttonStyle(.borderedProminent) }
+        }
+        .padding(14).background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+}
+
+struct Settings: View {
+    @ObservedObject var engine: Engine
+    @State private var deleted = false
+
+    var body: some View {
+        Form {
+            Section {
+                Picker("Model", selection: Binding(get: { engine.model }, set: { engine.model = $0; engine.send("choose_model", ["path": $0]) })) {
+                    ForEach(engine.models) { Text("\($0.name)  (\($0.gigabytes, specifier: "%.0f") GB)\($0.path == engine.models.first?.path && engine.models.count > 1 ? ", recommended" : "")").tag($0.path) }
+                }
+                if let best = engine.models.first, best.path != engine.model, !engine.model.isEmpty {
+                    LabeledContent { Button("Switch") { engine.model = best.path; engine.send("choose_model", ["path": best.path]) } } label: { Text("\(best.name) works better here"); Text("Smaller models get unfamiliar tasks wrong far more often.") }
+                }
+                Picker("Size", selection: $engine.size) {
+                    Text("Smaller").tag(0.85)
+                    Text("Automatic").tag(1.0)
+                    Text("Larger").tag(1.25)
+                }
+                LabeledContent("Open or talk", value: "⌃ ⌥ Space")
+            } footer: { Text("Tap the shortcut to type. Hold it to talk.").foregroundStyle(.secondary) }
+            Section {
+                Toggle(isOn: $engine.speaks) { Text("Say it when done"); Text("Spoken on this Mac by \(engine.speaker.name).") }
+                Picker("Pointer speed", selection: $engine.pace) {
+                    Text("Easy to follow").tag(300)
+                    Text("Fast").tag(120)
+                    Text("Fastest").tag(0)
+                }
+            }
+            Section("Privacy") {
+                LabeledContent { Button("Test", action: engine.verify) } label: { Text("Locked offline"); Text(lock) }
+                LabeledContent {
+                    Button("Show") { NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Berkelium Dive")) }
+                    Button(deleted ? "Deleted" : "Delete") { engine.send("clear_history"); deleted = true }.disabled(deleted)
+                } label: { Text("History"); Text("Every action, kept only on this Mac.") }
+            }
+        }
+        .formStyle(.grouped).frame(width: 480, height: 520)
+    }
+    private var lock: String {
+        switch engine.lock {
+        case .locked: return "Berkelium Dive can’t reach the internet."
+        case .checking: return "Trying to get online…"
+        case .proven(let n): return "Tried \(n) ways to get online. All blocked."
+        case .open(let names): return "Not locked: \(names.joined(separator: ", "))"
+        }
+    }
+}

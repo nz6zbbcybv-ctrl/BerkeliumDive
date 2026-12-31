@@ -1,0 +1,20 @@
+[package]
+name = "berkelium-host"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "berkelium"
+path = "src/main.rs"
+
+[dependencies]
+berkelium-core = { path = "../core" }
+berkelium-lock = { path = "../lock" }
+serde.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+berkelium-mac = { path = "../mac" }

@@ -1,0 +1,842 @@
+//! The loop: look, choose one step, check it, do it, look again.
+
+use crate::action::{answer, sum, Action, Step};
+use crate::log::Log;
+use crate::prompt;
+use crate::invented::invented;
+use crate::risk::{assess, file_name, Risk};
+use crate::screen::{changes, clean, is_question, lines, Screen};
+use serde::Serialize;
+use std::collections::HashSet;
+
+pub trait Desktop {
+    fn look(&mut self) -> Result<Screen, String>;
+    /// Does one thing. Must fail, without acting, if the control or the app is
+    /// no longer the one described in `seen`.
+    fn act(&mut self, action: &Action, seen: &Screen) -> Result<(), String>;
+    /// Where on screen the action lands: x, y, width, height from the top left.
+    fn place(&self, _: &Action, _: &Screen) -> Option<[f64; 4]> {
+        None
+    }
+    /// True if the person has used the mouse or pressed Escape since `resume`.
+    fn taken_over(&mut self) -> bool;
+    /// Called when the person hands control to us, at the start or with a yes.
+    fn resume(&mut self);
+    /// Waits for the screen to stop changing.
+    fn settle(&mut self);
+}
+
+pub trait Planner {
+    /// `not` is a kind of action the answer may not use.
+    fn plan(&mut self, system: &str, user: &str, not: Option<&Action>) -> Result<String, String>;
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    Thinking,
+    Step { note: String },
+    /// Sent just before acting, so the window can show where.
+    Point { at: [f64; 4] },
+    StepDone { ok: bool },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Question {
+    /// Yes or no to one exact action.
+    Approve { why: String },
+    /// The model needs a detail.
+    Detail { question: String },
+    /// The person moved the mouse. Carry on?
+    Resume,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Yes,
+    No,
+    Text(String),
+}
+
+/// The person's side of the conversation.
+pub trait Session {
+    fn event(&mut self, event: Event);
+    fn ask(&mut self, question: Question) -> Answer;
+    fn stopped(&self) -> bool;
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum Outcome {
+    Done { message: String },
+    Stopped,
+    Stuck { why: String },
+}
+
+pub struct Agent<'a> {
+    pub desktop: &'a mut dyn Desktop,
+    pub planner: &'a mut dyn Planner,
+    pub session: &'a mut dyn Session,
+    pub log: &'a mut Log,
+    pub max_steps: usize,
+}
+
+impl Agent<'_> {
+    pub fn run(&mut self, goal: &str) -> Outcome {
+        self.log.write("goal", goal);
+        self.desktop.resume();
+        let outcome = match prompt::small_talk(goal) {
+            Some(reply) => Outcome::Done { message: reply.into() },
+            None => self.work(goal).unwrap_or_else(|why| if self.session.stopped() { Outcome::Stopped } else { Outcome::Stuck { why } }),
+        };
+        self.log.write("outcome", &outcome);
+        outcome
+    }
+
+    fn work(&mut self, goal: &str) -> Result<Outcome, String> {
+        let mut history: Vec<String> = Vec::new();
+        let mut allowed: HashSet<String> = HashSet::new();
+        let mut last: Option<(Action, Screen)> = None;
+        let mut asked = false;
+        let mut wrote = false;
+        let mut checked = false;
+        let mut done: Vec<String> = Vec::new();
+        let mut menus: Vec<Vec<String>> = Vec::new();
+        let mut pending: Option<String> = None;
+        let mut repeats = 0;
+        let mut not: Option<Action> = None;
+        let mut doubted = false;
+        let mut saved = false;
+        let mut reminded = false;
+
+        if let Some(app) = open_only(goal) {
+            // No need to think about this one, or to load a model for it.
+            let action = Action::OpenApp { app: app.clone() };
+            if assess(&action, &Screen::default(), goal) == Risk::Fine {
+                self.session.event(Event::Step { note: format!("Open {app}") });
+                let result = self.desktop.act(&action, &Screen::default());
+                self.log.write("did", (format!("Opened {app}"), &result));
+                self.session.event(Event::StepDone { ok: result.is_ok() });
+                if result.is_ok() {
+                    return Ok(Outcome::Done { message: format!("{app} is open.") });
+                }
+                // Perhaps it's a folder or a document. Work it out the usual way.
+            }
+        }
+
+        for _ in 0..self.max_steps {
+            if self.session.stopped() {
+                return Ok(Outcome::Stopped);
+            }
+            let screen = self.desktop.look()?;
+            // Finish the last line of history with what that step did.
+            if let (Some(what), Some((_, before))) = (pending.take(), &last) {
+                let act = last.as_ref().map(|l| &l.0);
+                history.push(format!("{what}: {}", act.and_then(|a| result(a, goal, before, &screen)).unwrap_or_else(|| changes(before, &screen))));
+            }
+            self.session.event(Event::Thinking);
+            let reply = self.planner.plan(prompt::SYSTEM, &prompt::user(goal, &history, &screen), not.take().as_ref())?;
+            let mut step = Step::parse(&reply)?;
+            aim(&mut step.action, &screen);
+            // Asked to save, wrote something, and says it is finished without
+            // having saved. The next step is not in doubt.
+            let over = matches!(step.action, Action::Done { .. }) || already(&step.action, &screen);
+            if over && wrote && !saved && !reminded && wants_saving(goal) {
+                reminded = true;
+                step = Step { note: "Save".into(), action: Action::PressKeys { keys: "cmd+s".into() } };
+            }
+            if self.session.stopped() {
+                return Ok(Outcome::Stopped);
+            }
+
+            // Same choice on the same screen means it isn't working.
+            let here = (step.action.clone(), screen.clone());
+            if last.as_ref() == Some(&here) && step.action != Action::Wait {
+                repeats += 1;
+                not = Some(step.action.clone());
+                history.push("That same step was just tried and changed nothing. Choose a different one.".into());
+                if repeats >= 2 {
+                    return Err("I tried a few ways and none of them worked.".into());
+                }
+                continue;
+            }
+
+            match &step.action {
+                // Small models like to say "saved" without saving.
+                Action::Done { .. } if !saved && !reminded && wants_saving(goal) => {
+                    reminded = true;
+                    self.log.write("refused", "Said it was finished without saving.");
+                    history.push("Not finished: the goal says to save, and nothing has been saved yet. Press cmd+s now.".into());
+                    last = None;
+                    continue;
+                }
+                // Asked to do something, and "finished" before the first step.
+                Action::Done { .. } if !checked && history.is_empty() && does(goal) => {
+                    checked = true;
+                    history.push("You have not done anything yet. Use done now only if the screen above already shows the finished result. Otherwise take the first step.".into());
+                    last = None;
+                    continue;
+                }
+                // Small models stop after the first half of a longer request.
+                Action::Done { .. } if !checked && !history.is_empty() && has_parts(goal) => {
+                    checked = true;
+                    history.push("Before finishing, check each part of the goal against the steps above. If a part has no step that did it, do it now. If every part is done, use done again.".into());
+                    last = None;
+                    continue;
+                }
+                Action::Done { message } if !saved && wants_saving(goal) => {
+                    return Ok(Outcome::Done { message: format!("{message} I haven’t saved it, though.") });
+                }
+                Action::Done { message } => return Ok(Outcome::Done { message: message.clone() }),
+                // Small models ask what the screen already tells them.
+                Action::AskUser { .. } if !asked && history.is_empty() => {
+                    asked = true;
+                    history.push("You were about to ask the person something before trying anything. \"The open window\" and \"here\" mean the screen above. If the goal and the screen say enough, take the next step. Ask only for a detail that neither gives, such as an address.".into());
+                    last = None;
+                    continue;
+                }
+                Action::AskUser { question } => {
+                    match self.session.ask(Question::Detail { question: question.clone() }) {
+                        Answer::Text(t) => history.push(format!("Asked: {}. They said: {}", clean(question, 300), clean(&t, 1000))),
+                        _ => return Ok(Outcome::Stopped),
+                    }
+                    self.desktop.resume();
+                    continue;
+                }
+                _ => {}
+            }
+
+            if let Some(problem) = made_up(&step.action, goal, &history, &screen).or_else(|| uncalled_for(&step.action, goal, &screen)) {
+                self.log.write("refused", &problem);
+                history.push(problem);
+                if !matches!(step.action, Action::SetText { .. }) {
+                    not = Some(step.action.clone()); // Text may only need a better value.
+                }
+                last = Some(here);
+                continue;
+            }
+
+            // "Make a folder" must not make two. Some goals do need a menu twice,
+            // so this only makes the model look again, once.
+            if let Action::ChooseMenu { path } = &step.action {
+                if !doubted && menus.last() == Some(path) && history.last().is_some_and(|h| h.contains("it worked")) {
+                    doubted = true;
+                    history.push("You were about to do the same thing a second time, although it worked. If the goal needed it only once, use done. If the goal needs more than one, do it again.".into());
+                    last = None; // Nothing was tried, so choosing it again isn't a repeat.
+                    continue;
+                }
+            }
+
+            let what = summary(&step.action, &screen);
+            // Going round and round while small things change on the screen.
+            let limit = if matches!(step.action, Action::Scroll { .. } | Action::Wait) { 8 } else { 4 };
+            if done.iter().filter(|d| **d == what).count() >= limit {
+                return Err(format!("I kept doing the same thing without getting there: {what}."));
+            }
+            if done.iter().filter(|d| **d == what).count() + 1 == limit {
+                history.push(format!("{what}: you have done this {} times and the goal is still not met. It is not the way. Try something different.", limit - 1));
+                done.push(what);
+                last = None;
+                continue;
+            }
+            self.session.event(Event::Step { note: step.note.clone() });
+            let mut risk = assess(&step.action, &screen, goal);
+            if let Action::ChooseMenu { path } = &step.action {
+                // A confused model can make the same folder twenty times.
+                let times = menus.iter().filter(|m| *m == path).count();
+                if times >= 2 && risk == Risk::Fine {
+                    risk = Risk::Ask { why: format!("I’ve already chosen “{}” {times} times. Do it again?", path.join(" > ")), once_per_task: false };
+                }
+                menus.push(path.clone());
+            }
+            match risk {
+                Risk::Never(why) => {
+                    self.log.write("refused", (&what, &why));
+                    self.session.event(Event::StepDone { ok: false });
+                    history.push(format!("{what}: not allowed. {why}"));
+                    last = Some(here);
+                    continue;
+                }
+                Risk::Ask { why, once_per_task } => {
+                    let key = format!("{}|{what}", screen.app_id);
+                    if !(once_per_task && allowed.contains(&key)) {
+                        let yes = self.session.ask(Question::Approve { why: why.clone() }) == Answer::Yes;
+                        self.log.write(if yes { "approved" } else { "declined" }, (&what, &why));
+                        if !yes {
+                            self.session.event(Event::StepDone { ok: false });
+                            return Ok(Outcome::Stopped);
+                        }
+                        self.desktop.resume();
+                        if once_per_task {
+                            allowed.insert(key);
+                        }
+                    }
+                }
+                Risk::Fine => {}
+            }
+
+            if self.desktop.taken_over() {
+                if self.session.ask(Question::Resume) != Answer::Yes {
+                    return Ok(Outcome::Stopped);
+                }
+                self.desktop.resume();
+                self.session.event(Event::StepDone { ok: false });
+                continue; // The screen may be different now. Look again.
+            }
+            if self.session.stopped() {
+                return Ok(Outcome::Stopped);
+            }
+
+            if let Some(at) = self.desktop.place(&step.action, &screen) {
+                self.session.event(Event::Point { at });
+            }
+            let result = self.desktop.act(&step.action, &screen);
+            self.log.write("did", (&what, &result));
+            self.session.event(Event::StepDone { ok: result.is_ok() });
+            match &result {
+                Ok(()) => {
+                    saved = saves(&step.action) || (saved && !matches!(step.action, Action::SetText { .. } | Action::ReplaceText { .. }));
+                    wrote |= matches!(step.action, Action::SetText { .. } | Action::ReplaceText { .. });
+                    done.push(what.clone());
+                    pending = Some(what);
+                }
+                Err(e) => history.push(format!("{what}: failed. {}", clean(e, 200))),
+            }
+            last = Some(here);
+            self.desktop.settle();
+        }
+        Err(format!("I stopped after {} steps without finishing.", self.max_steps))
+    }
+}
+
+/// Why this text can't be typed, if it contains a detail from nowhere.
+pub fn made_up(action: &Action, goal: &str, history: &[String], screen: &Screen) -> Option<String> {
+    let (Action::SetText { text, .. } | Action::ReplaceText { new: text, .. }) = action else { return None };
+    let known = format!("{goal}\n{}\n{}", history.join("\n"), screen.describe());
+    invented(text, &known).map(|_| "You tried to type an address or number that nobody gave you. Use ask_user to ask for it.".into())
+}
+
+/// The result of steps whose effect is easy to miss on the screen.
+fn result(action: &Action, goal: &str, before: &Screen, after: &Screen) -> Option<String> {
+    let number = |e: &crate::screen::Element| {
+        let t = if e.value.is_empty() { &e.name } else { &e.value };
+        (e.role == "text").then(|| t.chars().filter(|c| !matches!(c, ',' | ' ' | '\u{200e}')).collect::<String>().replace('−', "-").parse::<f64>().ok()).flatten()
+    };
+    match action {
+        Action::PressKeys { keys } if after.app_id == "com.apple.calculator" => {
+            let right = answer(&sum(keys)?)?;
+            let e = after.elements.iter().find(|e| number(e).is_some_and(|n| (n - right).abs() <= right.abs().max(1.) * 1e-6))?;
+            Some(format!("it worked, the display shows the answer: {}", clean(if e.value.is_empty() { &e.name } else { &e.value }, 40)))
+        }
+        // `changes` would show only the start of a long text, where nothing changed.
+        Action::ChooseMenu { .. } | Action::PressKeys { .. } if after.app_id == "com.apple.finder" && !before.elements.iter().any(|e| e.focused) => {
+            let e = after.elements.iter().find(|e| e.focused && e.role == "field" && e.name != "Search")?;
+            Some(format!("it worked, and {} field \"{}\" is waiting for a name. If the goal gives a name, type it there with set_text. Don't make another.", e.id, clean(&e.value, 60)))
+        }
+        Action::MoveFile { .. } => Some("it worked, it is inside that folder now".into()),
+        Action::ReplaceText { old, new, .. } => Some(format!("it worked, the text now says \"{}\" where it said \"{}\"", lines(new, 100), lines(old, 100))),
+        Action::SetText { id, .. } if before.window == after.window => {
+            before.element(*id)?;
+            let renaming = is_naming(action, before) || after.app_id == "com.apple.finder" && matches!(before.element(*id)?.role.as_str(), "row" | "image");
+            Some(format!("it worked, the text is in. Don't type it again.{}", if renaming { " The new name is kept." } else { "" }))
+        }
+        Action::Click { id } if after.app_id == "com.apple.finder" && matches!(before.element(*id)?.role.as_str(), "row" | "image") && before.window == after.window => {
+            let goal = goal.to_lowercase();
+            let open = goal.split(' ').any(|w| ["open", "show", "go"].contains(&w)) && !goal.contains("select");
+            Some(if open { "it is selected, but not opened. To open it, press cmd+o." } else { "it worked, it is selected now." }.into())
+        }
+        Action::PressKeys { .. } if before == after && after.app_id == "com.apple.finder" && !after.elements.iter().any(|e| e.value == "selected") => {
+            Some("nothing happened, because no file is selected. Click the file first.".into())
+        }
+        Action::PressKeys { keys } if before.window == after.window && matches!(crate::action::parse_keys(keys), Some((m, k)) if m == ["cmd"] && (k == "a" || k == "c")) => {
+            Some("it worked, though nothing on screen shows it. To change text, use set_text with the whole new text, or replace_text.".into())
+        }
+        // An untitled document opens a panel instead, which `changes` describes.
+        a if saves(a) && before.window == after.window && before.elements.len() == after.elements.len() => Some("it worked, the file is saved. Nothing on screen shows this.".into()),
+        _ => None,
+    }
+}
+
+/// Steps that can only be a mistake: changing a document to answer a question,
+/// typing what is already there, or making a second folder before naming the first.
+fn uncalled_for(action: &Action, goal: &str, screen: &Screen) -> Option<String> {
+    let folder = match action {
+        Action::ChooseMenu { path } => path.last().is_some_and(|p| p.starts_with("New Folder")),
+        Action::PressKeys { keys } => crate::action::parse_keys(keys).is_some_and(|(m, k)| k == "n" && m == ["cmd", "shift"]),
+        _ => false,
+    };
+    let nothing_chosen = screen.app_id == "com.apple.finder" && !screen.elements.iter().any(|e| e.value == "selected");
+    if let Action::PressKeys { keys } = action {
+        if nothing_chosen && matches!(crate::action::parse_keys(keys), Some((m, k)) if m == ["cmd"] && ["d", "o", "c"].contains(&k.as_str())) {
+            return Some("No file is selected yet. Click the file first, then press the keys.".into());
+        }
+    }
+    if folder {
+        let waiting = screen.app_id == "com.apple.finder" && screen.elements.iter().any(|e| e.focused && e.role == "field" && e.name != "Search");
+        return waiting
+            .then(|| "The folder is already made. Its name field is waiting: use set_text on the field where the cursor is. If it needs no name, press return.".into());
+    }
+    if let Action::Click { id } = action {
+        // Pressing the view that is already on changes nothing, over and over.
+        if screen.element(*id).is_some_and(|e| matches!(e.role.as_str(), "radio" | "tab") && matches!(e.value.as_str(), "1" | "selected")) {
+            return Some("That is already on, so that part is done. Do the next part of the goal, or use done and answer it.".into());
+        }
+    }
+    if let Action::SetText { text, .. } = action {
+        if sum(text).is_some() && screen.app_id != "com.apple.calculator" && goal.to_lowercase().contains("calculator") {
+            return Some("Sums go in Calculator, not here. Use open_app to go to Calculator, then press_keys with the whole sum.".into());
+        }
+    }
+    if already(action, screen) {
+        return Some("It already says exactly that, so nothing needs typing. Do the next part of the goal, or use done if there is none.".into());
+    }
+    let (Action::SetText { id, .. } | Action::ReplaceText { id, .. }) = action else { return None };
+    let kept = screen.element(*id).is_some_and(|e| (e.role == "text area" && !e.value.is_empty()) || matches!(e.role.as_str(), "row" | "image"));
+    (is_question(goal) && kept).then(|| "The goal is a question, so don't change anything. Answer it with done.".into())
+}
+
+/// Typing into the name of a file in Finder.
+pub fn is_naming(action: &Action, screen: &Screen) -> bool {
+    let Action::SetText { id, .. } = action else { return false };
+    screen.app_id == "com.apple.finder" && screen.element(*id).is_some_and(|e| e.focused && e.role == "field" && e.name != "Search")
+}
+
+/// The app in "Open Notes", when that is the whole request.
+pub fn open_only(goal: &str) -> Option<String> {
+    let goal = goal.trim().trim_end_matches(['.', '!']);
+    let (verb, rest) = goal.split_once(' ')?;
+    let name = rest.trim().trim_end_matches(" app").trim_start_matches("the ").trim();
+    let short = name.split(' ').count() <= 3 && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-' || c == '.');
+    let more = name.to_lowercase().split(' ').any(|w| ["and", "then", "a", "an", "my", "new", "this", "in", "with", "from", "to"].contains(&w));
+    (["open", "launch", "start"].contains(&verb.to_lowercase().as_str()) && short && !more).then(|| name.to_string())
+}
+
+const DOING: &[&str] = &["move", "put", "rename", "type", "write", "open", "close", "copy", "make", "create", "add", "delete", "remove", "change", "replace", "select", "tell", "paste", "switch", "sort", "name", "call", "duplicate", "show", "turn"];
+
+/// Starts by asking for something to be done.
+fn does(goal: &str) -> bool {
+    !is_question(goal) && goal.to_lowercase().split_whitespace().next().is_some_and(|w| DOING.contains(&w))
+}
+
+/// "Make a folder and move the file into it", but not "write it and save".
+fn has_parts(goal: &str) -> bool {
+    let goal = goal.to_lowercase().replace(", ", " ").replace(" and save", "").replace(" then save", "");
+    let words: Vec<&str> = goal.split_whitespace().collect();
+    words.windows(2).any(|w| ["and", "then"].contains(&w[0]) && DOING.contains(&w[1]))
+}
+
+/// Finder shows a selected file's name in its path bar too. The file is meant.
+fn aim(action: &mut Action, screen: &Screen) {
+    if screen.app_id != "com.apple.finder" {
+        return;
+    }
+    let fix = |id: &mut u32| {
+        let Some(e) = screen.element(*id).filter(|e| e.role == "text") else { return };
+        if let Some(file) = screen.elements.iter().find(|f| matches!(f.role.as_str(), "row" | "image") && file_name(f) == e.name) {
+            *id = file.id;
+        }
+    };
+    match action {
+        Action::Click { id } | Action::SetText { id, .. } => fix(id),
+        Action::MoveFile { id, into } => { fix(id); fix(into) }
+        _ => {}
+    }
+}
+
+/// Typing what is there already.
+fn already(action: &Action, screen: &Screen) -> bool {
+    match action {
+        Action::SetText { id, text } => screen.element(*id).is_some_and(|e| !text.is_empty() && e.value.trim_end() == text.trim_end()),
+        Action::ReplaceText { old, new, .. } => old == new,
+        _ => false,
+    }
+}
+
+fn wants_saving(goal: &str) -> bool {
+    let goal = goal.to_lowercase();
+    !goal.contains("not save") && !goal.contains("n't save") && !goal.contains("n’t save") && !goal.contains("without saving")
+        && goal.split(|c: char| !c.is_alphanumeric()).any(|w| w == "save")
+}
+
+fn saves(action: &Action) -> bool {
+    match action {
+        Action::PressKeys { keys } => crate::action::parse_keys(keys).is_some_and(|(m, k)| k == "s" && m.contains(&"cmd")),
+        Action::ChooseMenu { path } => path.last().is_some_and(|p| p.starts_with("Save") || p.starts_with("Export")),
+        _ => false,
+    }
+}
+
+fn summary(action: &Action, screen: &Screen) -> String {
+    let named = |id: &u32| match screen.element(*id) {
+        Some(e) if !e.name.is_empty() => format!("{} \"{}\"", e.role, clean(&e.name, 80)),
+        Some(e) => e.role.clone(),
+        None => "missing control".into(),
+    };
+    let app = clean(&screen.app, 60);
+    match action {
+        Action::OpenApp { app } => format!("Opened {app}"),
+        Action::Click { id } => format!("Clicked {} in {app}", named(id)),
+        Action::SetText { id, text } => {
+            let secure = screen.element(*id).is_some_and(|e| e.secure);
+            let text = if secure { "(hidden)".into() } else { lines(text, 200) };
+            format!("Typed \"{text}\" into {} in {app}", named(id))
+        }
+        Action::ReplaceText { id, old, new } => format!("Changed \"{}\" to \"{}\" in {} in {app}", clean(old, 100), clean(new, 200), named(id)),
+        Action::MoveFile { id, into } => {
+            let name = |id: &u32| screen.element(*id).map_or("something".into(), |e| clean(file_name(e), 80));
+            format!("Moved \"{}\" into \"{}\"", name(id), name(into))
+        }
+        Action::PressKeys { keys } => format!("Pressed {keys} in {app}"),
+        Action::ChooseMenu { path } => format!("Chose {} in {app}", path.join(" > ")),
+        Action::Scroll { id, down } => format!("Scrolled {} {}", if *down { "down" } else { "up" }, named(id)),
+        Action::Wait => "Waited".into(),
+        Action::AskUser { .. } => "Asked a question".into(),
+        Action::Done { .. } => "Finished".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen::Element;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Fake {
+        screen: Screen,
+        did: Vec<Action>,
+        taken: bool,
+        changes: bool,
+    }
+    impl Desktop for Fake {
+        fn look(&mut self) -> Result<Screen, String> {
+            if self.changes {
+                self.screen.window.push('.');
+            }
+            Ok(self.screen.clone())
+        }
+        fn act(&mut self, a: &Action, _: &Screen) -> Result<(), String> {
+            self.did.push(a.clone());
+            Ok(())
+        }
+        fn taken_over(&mut self) -> bool {
+            self.taken
+        }
+        fn resume(&mut self) {
+            self.taken = false;
+        }
+        fn settle(&mut self) {}
+    }
+
+    struct Script(VecDeque<&'static str>, Vec<String>);
+    impl Planner for Script {
+        fn plan(&mut self, _: &str, user: &str, _: Option<&Action>) -> Result<String, String> {
+            self.1.push(user.into());
+            self.0.pop_front().map(Into::into).ok_or("script ended".into())
+        }
+    }
+
+    #[derive(Default)]
+    struct Person {
+        answers: VecDeque<Answer>,
+        asked: Vec<Question>,
+        stop_after_thinking: bool,
+        stopped: bool,
+    }
+    impl Session for Person {
+        fn event(&mut self, e: Event) {
+            if e == Event::Thinking && self.stop_after_thinking {
+                self.stopped = true;
+            }
+        }
+        fn ask(&mut self, q: Question) -> Answer {
+            self.asked.push(q);
+            self.answers.pop_front().unwrap_or(Answer::No)
+        }
+        fn stopped(&self) -> bool {
+            self.stopped
+        }
+    }
+
+    fn mail() -> Fake {
+        let e = |id, role: &str, name: &str| Element { id, role: role.into(), name: name.into(), enabled: true, ..Default::default() };
+        Fake {
+            screen: Screen {
+                app: "Mail".into(),
+                app_id: "com.apple.mail".into(),
+                elements: vec![e(1, "button", "Send"), e(2, "field", "To"), e(3, "button", "Wibble")],
+                ..Default::default()
+            },
+            changes: true,
+            ..Default::default()
+        }
+    }
+
+    fn run(d: &mut Fake, p: &mut Person, steps: &[&'static str]) -> (Outcome, Vec<String>) {
+        let mut s = Script(steps.iter().copied().collect(), vec![]);
+        let o = Agent { desktop: d, planner: &mut s, session: p, log: &mut Log::off(), max_steps: 10 }.run("Mail dana@example.com");
+        (o, s.1)
+    }
+
+    const SEND: &str = r#"{"note":"Send it","do":"click","id":1}"#;
+    const WIBBLE: &str = r#"{"note":"Wibble","do":"click","id":3}"#;
+    const TYPE: &str = r#"{"note":"Fill in To","do":"set_text","id":2,"text":"dana@example.com"}"#;
+    const DONE: &str = r#"{"note":"Finished","do":"done","message":"ok"}"#;
+
+    #[test]
+    fn a_no_means_nothing_happens() {
+        let (mut d, mut p) = (mail(), Person::default());
+        assert_eq!(run(&mut d, &mut p, &[SEND, DONE]).0, Outcome::Stopped);
+        assert!(d.did.is_empty());
+    }
+
+    #[test]
+    fn every_send_needs_its_own_yes() {
+        let (mut d, mut p) = (mail(), Person { answers: [Answer::Yes, Answer::No].into(), ..Default::default() });
+        run(&mut d, &mut p, &[SEND, SEND, DONE]);
+        assert_eq!((d.did.len(), p.asked.len()), (1, 2));
+    }
+
+    #[test]
+    fn an_unfamiliar_button_asks_once_per_task() {
+        let (mut d, mut p) = (mail(), Person { answers: [Answer::Yes].into(), ..Default::default() });
+        run(&mut d, &mut p, &[WIBBLE, WIBBLE, DONE]);
+        assert_eq!((d.did.len(), p.asked.len()), (2, 1));
+    }
+
+    #[test]
+    fn stop_while_thinking_prevents_the_step() {
+        let (mut d, mut p) = (mail(), Person { stop_after_thinking: true, ..Default::default() });
+        assert_eq!(run(&mut d, &mut p, &[TYPE]).0, Outcome::Stopped);
+        assert!(d.did.is_empty());
+    }
+
+    struct Grabbed(Fake);
+    impl Desktop for Grabbed {
+        fn look(&mut self) -> Result<Screen, String> {
+            self.0.look()
+        }
+        fn act(&mut self, a: &Action, s: &Screen) -> Result<(), String> {
+            self.0.act(a, s)
+        }
+        fn taken_over(&mut self) -> bool {
+            true
+        }
+        fn resume(&mut self) {}
+        fn settle(&mut self) {}
+    }
+
+    #[test]
+    fn moving_the_mouse_pauses_before_the_step() {
+        let mut d = Grabbed(mail());
+        let mut p = Person::default();
+        let mut s = Script([TYPE].into(), vec![]);
+        let o = Agent { desktop: &mut d, planner: &mut s, session: &mut p, log: &mut Log::off(), max_steps: 10 }.run("Mail dana@example.com");
+        assert_eq!(o, Outcome::Stopped);
+        assert_eq!(p.asked, [Question::Resume]);
+        assert!(d.0.did.is_empty());
+    }
+
+    #[test]
+    fn going_in_circles_ends_the_task() {
+        let (mut d, mut p) = (mail(), Person::default());
+        d.changes = false;
+        let (o, _) = run(&mut d, &mut p, &[TYPE, TYPE, TYPE, TYPE]);
+        assert!(matches!(o, Outcome::Stuck { .. }));
+        assert_eq!(d.did.len(), 1);
+    }
+
+    #[test]
+    fn a_made_up_address_is_never_typed() {
+        let (mut d, mut p) = (mail(), Person { answers: [Answer::Text("sam@real.example".into())].into(), ..Default::default() });
+        let (o, seen) = run(&mut d, &mut p, &[
+            r#"{"note":"To","do":"set_text","id":2,"text":"sam@example.com"}"#,
+            r#"{"note":"Ask","do":"ask_user","question":"Sam's address?"}"#,
+            r#"{"note":"To","do":"set_text","id":2,"text":"sam@real.example"}"#,
+            DONE,
+        ]);
+        assert!(matches!(o, Outcome::Done { .. }));
+        assert_eq!(d.did, [Action::SetText { id: 2, text: "sam@real.example".into() }]);
+        assert!(seen[1].contains("nobody gave you"));
+    }
+
+    #[test]
+    fn the_same_menu_choice_asks_the_third_time() {
+        const NEW: &str = r#"{"note":"New folder","do":"choose_menu","path":["File","New Folder"]}"#;
+        let (mut d, mut p) = (mail(), Person::default());
+        d.screen.app_id = "com.apple.finder".into();
+        assert_eq!(run(&mut d, &mut p, &[NEW, NEW, NEW, NEW]).0, Outcome::Stopped);
+        assert_eq!((d.did.len(), p.asked.len()), (2, 1));
+    }
+
+    fn run_goal(goal: &str, d: &mut Fake, steps: &[&'static str]) -> (Outcome, Vec<Question>) {
+        let (mut s, mut p) = (Script(steps.iter().copied().collect(), vec![]), Person::default());
+        let o = Agent { desktop: d, planner: &mut s, session: &mut p, log: &mut Log::off(), max_steps: 10 }.run(goal);
+        (o, p.asked)
+    }
+
+    fn document() -> Fake {
+        let mut d = mail();
+        d.screen.app_id = "com.apple.TextEdit".into();
+        d.screen.elements = vec![Element { id: 1, role: "text area".into(), value: "Meet on Monday".into(), enabled: true, ..Default::default() }];
+        d
+    }
+
+    #[test]
+    fn it_cannot_claim_to_have_saved() {
+        const WRITE: &str = r#"{"note":"Write","do":"set_text","id":1,"text":"Milk"}"#;
+        const SAVE: &str = r#"{"note":"Save","do":"press_keys","keys":"cmd+s"}"#;
+        let mut d = document();
+        let (o, asked) = run_goal("Change it to Milk and save it", &mut d, &[WRITE, DONE, DONE]);
+        assert_eq!(o, Outcome::Done { message: "ok".into() });
+        assert_eq!((d.did.len(), asked.len()), (2, 0));
+        assert_eq!(d.did[1], Action::PressKeys { keys: "cmd+s".into() });
+        // With nothing written, saving might be wrong, so the person is told.
+        let (o, _) = run_goal("Save it", &mut document(), &[DONE, DONE]);
+        assert!(matches!(o, Outcome::Done { message } if message.contains("haven’t saved")));
+        // Saving first and then changing it again doesn't count.
+        let (o, _) = run_goal("Change it to Milk and save it", &mut document(), &[SAVE, WRITE, DONE, DONE]);
+        assert_eq!(o, Outcome::Done { message: "ok".into() });
+        assert!(!wants_saving("Close it, don't save") && !wants_saving("Open the saved file"));
+    }
+
+    #[test]
+    fn a_question_never_changes_the_document() {
+        const WRITE: &str = r#"{"note":"Write","do":"set_text","id":1,"text":"Monday"}"#;
+        let mut d = document();
+        assert!(matches!(run_goal("What day is the meeting?", &mut d, &[WRITE, DONE]).0, Outcome::Done { .. }));
+        assert!(d.did.is_empty());
+    }
+
+    #[test]
+    fn the_answer_is_picked_out_from_other_numbers_on_the_display() {
+        let e = |id, value: &str| Element { id, role: "text".into(), name: "Input".into(), value: value.into(), enabled: true, ..Default::default() };
+        let s = Screen { app_id: "com.apple.calculator".into(), elements: vec![e(1, "3,372.30"), e(2, "36")], ..Default::default() };
+        let keys = |k: &str| Action::PressKeys { keys: k.into() };
+        assert!(result(&keys("240*0.15="), "", &s, &s).unwrap().ends_with("answer: 36"));
+        assert_eq!(result(&keys("2*2="), "", &s, &s), None, "never claims an answer the display doesn't show");
+    }
+
+    #[test]
+    fn asking_first_gets_one_second_thought() {
+        const ASK: &str = r#"{"note":"Ask","do":"ask_user","question":"Which folder?"}"#;
+        let (o, asked) = run_goal("How many files are here?", &mut mail(), &[ASK, DONE]);
+        assert!(matches!(o, Outcome::Done { .. }) && asked.is_empty());
+        let (_, asked) = run_goal("Email my landlord", &mut mail(), &[ASK, ASK]);
+        assert_eq!(asked.len(), 1);
+    }
+
+    #[test]
+    fn opening_an_app_needs_no_model() {
+        let mut d = document();
+        let (o, _) = run_goal("Open Notes", &mut d, &[]);
+        assert_eq!(o, Outcome::Done { message: "Notes is open.".into() });
+        assert_eq!(d.did, [Action::OpenApp { app: "Notes".into() }]);
+        assert_eq!(open_only("launch the Font Book app."), Some("Font Book".into()));
+        for more in ["Open Notes and write hi", "Open my invoice", "Open a new tab", "Start", "Open https://x.example", "Close Notes"] {
+            assert_eq!(open_only(more), None, "{more}");
+        }
+        // A shell still asks, even when named, so it goes the long way round.
+        let (_, asked) = run_goal("Open Terminal", &mut document(), &[r#"{"note":"Open","do":"open_app","app":"Terminal"}"#]);
+        assert_eq!(asked.len(), 1);
+    }
+
+    #[test]
+    fn going_round_in_circles_on_a_changing_screen_ends() {
+        const NAME: &str = r#"{"note":"Click Back","do":"click","id":4}"#;
+        let mut d = mail(); // Its window changes every time.
+        d.screen.elements.push(Element { id: 4, role: "button".into(), name: "Back".into(), enabled: true, ..Default::default() });
+        let (o, _) = run_goal("Mail dana@example.com", &mut d, &[NAME; 9]);
+        assert!(matches!(o, Outcome::Stuck { why } if why.contains("same thing")));
+        assert_eq!(d.did.len(), 3);
+    }
+
+    #[test]
+    fn longer_requests_get_a_last_check() {
+        assert!(has_parts("Make a folder called Old and move beta.txt into it") && has_parts("Work it out, then type the answer"));
+        for one in ["Write Milk and save it", "Find salt and pepper", "Make a new folder"] { assert!(!has_parts(one), "{one}") }
+        let mut d = document();
+        const MORE: &str = r#"{"note":"Write","do":"set_text","id":1,"text":"Milk"}"#;
+        const NOTES: &str = r#"{"note":"Notes","do":"open_app","app":"Notes"}"#;
+        let (o, _) = run_goal("Change it to Milk and open Notes", &mut d, &[MORE, DONE, NOTES, DONE]);
+        assert!(matches!(o, Outcome::Done { .. }));
+        assert_eq!(d.did.len(), 2);
+    }
+
+    #[test]
+    fn typing_what_is_already_there_is_skipped() {
+        const SAME: &str = r#"{"note":"Write","do":"set_text","id":1,"text":"Meet on Monday"}"#;
+        let mut d = document();
+        assert!(matches!(run_goal("Write Meet on Monday", &mut d, &[SAME, DONE]).0, Outcome::Done { .. }));
+        assert!(d.did.is_empty());
+    }
+
+    #[test]
+    fn the_path_bar_stands_for_the_file() {
+        let e = |id, role: &str, name: &str| Element { id, role: role.into(), name: name.into(), enabled: true, ..Default::default() };
+        let s = Screen { app_id: "com.apple.finder".into(), elements: vec![e(1, "row", "a.txt · Today"), e(2, "text", "a.txt"), e(3, "text", "Desk")], ..Default::default() };
+        let mut a = Action::SetText { id: 2, text: "b.txt".into() };
+        aim(&mut a, &s);
+        assert_eq!(a, Action::SetText { id: 1, text: "b.txt".into() });
+        let mut other = Action::Click { id: 3 };
+        aim(&mut other, &s);
+        assert_eq!(other, Action::Click { id: 3 });
+    }
+
+    #[test]
+    fn making_a_second_one_needs_a_second_thought() {
+        const NEW: &str = r#"{"note":"New folder","do":"choose_menu","path":["File","New Folder"]}"#;
+        struct Growing(Fake);
+        impl Desktop for Growing {
+            fn look(&mut self) -> Result<Screen, String> { self.0.look() }
+            fn act(&mut self, a: &Action, s: &Screen) -> Result<(), String> {
+                self.0.screen.elements.push(crate::screen::Element { id: 9, role: "row".into(), name: format!("folder {}", self.0.did.len()), enabled: true, ..Default::default() });
+                self.0.act(a, s)
+            }
+            fn taken_over(&mut self) -> bool { false }
+            fn resume(&mut self) {}
+            fn settle(&mut self) {}
+        }
+        for (steps, made) in [(vec![NEW, NEW, DONE], 1), (vec![NEW, NEW, NEW, DONE], 2)] {
+            let mut d = Growing(mail());
+            (d.0.changes, d.0.screen.app_id) = (false, "com.apple.finder".into());
+            let mut s = Script(steps.into(), vec![]);
+            let o = Agent { desktop: &mut d, planner: &mut s, session: &mut Person::default(), log: &mut Log::off(), max_steps: 10 }.run("Make a folder");
+            assert!(matches!(o, Outcome::Done { .. }), "{o:?}");
+            assert_eq!(d.0.did.len(), made);
+        }
+    }
+
+    #[test]
+    fn an_unusable_answer_ends_the_task_cleanly() {
+        let (mut d, mut p) = (mail(), Person::default());
+        assert!(matches!(run(&mut d, &mut p, &["{oops"]).0, Outcome::Stuck { .. }));
+    }
+
+    #[test]
+    fn the_unchanged_part_of_the_prompt_comes_first() {
+        let (mut d, mut p) = (mail(), Person::default());
+        d.changes = false;
+        let (_, seen) = run(&mut d, &mut p, &[TYPE, DONE]);
+        let same = seen[0].bytes().zip(seen[1].bytes()).take_while(|(a, b)| a == b).count();
+        assert!(same > d.screen.describe().len());
+    }
+
+    #[test]
+    fn a_greeting_is_answered_without_the_model() {
+        for hi in ["hi", "Hello!", "  hey "] {
+            let mut s = Script([].into(), vec![]);
+            let o = Agent { desktop: &mut mail(), planner: &mut s, session: &mut Person::default(), log: &mut Log::off(), max_steps: 10 }.run(hi);
+            assert!(matches!(o, Outcome::Done { message } if message.starts_with("Hi!")));
+            assert!(s.1.is_empty());
+        }
+        assert_eq!(prompt::small_talk("hi, make a folder"), None);
+    }
+
+    #[test]
+    fn a_cancelled_thought_counts_as_stopped() {
+        let (mut d, mut p) = (mail(), Person { stop_after_thinking: true, ..Default::default() });
+        assert_eq!(run(&mut d, &mut p, &[]).0, Outcome::Stopped); // The planner fails.
+    }
+}

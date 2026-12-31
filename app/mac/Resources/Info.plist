@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>Berkelium Dive</string>
+  <key>CFBundleDisplayName</key><string>Berkelium Dive</string>
+  <key>CFBundleIdentifier</key><string>io.github.nz6zbbcybv-ctrl.berkelium-dive</string>
+  <key>CFBundleExecutable</key><string>berkelium-app</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>Berkelium Dive listens only while you hold its shortcut. Your voice stays on this Mac.</string>
+  <key>NSSpeechRecognitionUsageDescription</key><string>Berkelium Dive turns your speech into text on this Mac. Nothing is sent to Apple.</string>
+</dict></plist>

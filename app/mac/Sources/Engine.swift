@@ -1,0 +1,437 @@
+import AVFoundation
+import ApplicationServices
+import Foundation
+import Speech
+import SwiftUI
+
+/// Everything the window shows, and the pipe to the process that does the work.
+@MainActor
+final class Engine: ObservableObject {
+    struct Step: Identifiable { let id: Int; let note: String; var failed = false }
+    struct Model: Decodable, Identifiable, Hashable { let name: String; let path: String; let gigabytes: Double; var id: String { path } }
+    struct Question: Equatable { enum Kind: String { case approve, detail, resume }; let kind: Kind; let text: String }
+    enum Mode { case idle, listening, working }
+    enum Lock { case locked, checking, proven(Int), open([String]) }
+
+    @Published var mode = Mode.idle
+    @Published var goal = ""
+    @Published var steps: [Step] = []
+    @Published var message = ""
+    @Published var question: Question?
+    @Published var stopping = false
+    /// The model is being loaded.
+    @Published var waking = false
+    @Published var lock = Lock.locked
+    @Published var level: Float = 0
+    /// The orb is out, rather than the typing field.
+    @Published var talking = false
+    /// 1 is right for the screen. The person can nudge it.
+    @Published var size = UserDefaults.standard.object(forKey: "size") as? Double ?? 1 { didSet { UserDefaults.standard.set(size, forKey: "size"); resized() } }
+    @Published var scale: CGFloat = 1
+    /// Says the result out loud, with a voice that lives on this Mac.
+    @Published var speaks = UserDefaults.standard.object(forKey: "speaks") as? Bool ?? true { didSet { UserDefaults.standard.set(speaks, forKey: "speaks"); if !speaks { speaker.stop() } } }
+    /// How long the pointer is shown before each action, in milliseconds.
+    @Published var pace = UserDefaults.standard.object(forKey: "pace") as? Int ?? 120 { didSet { UserDefaults.standard.set(pace, forKey: "pace"); sendPace() } }
+    @Published var side = HorizontalAlignment.center
+
+    @Published var known = false
+    @Published var accessibility = true
+    @Published var models: [Model] = []
+    @Published var model = ""
+    @Published var idleMinutes = 3
+    @Published var hearing = Voice.ready
+    /// Allowed, but this copy started before that and can't use it yet.
+    @Published var reopen = false
+
+    /// Asks the window to come forward, without taking over the keyboard.
+    var reveal: () -> Void = {}
+    var hide: () -> Void = {}, resized: () -> Void = {}, openSettings: () -> Void = {}, openSetup: () -> Void = {}
+    /// Shows where the next action lands. nil when the task is over.
+    var point: (CGRect?) -> Void = { _ in }
+    /// A key or click already on its way must not approve anything.
+    private var armedAt = Date.distantPast
+    private var watching: Timer?
+    private var refused = 0
+    private var process: Process?
+    private var input: FileHandle?
+    private var pending = Data()
+    private let voice = Voice()
+    let speaker = Speaker()
+    private var hinting: Timer?
+
+    func launch(helper: URL) throws {
+        let p = Process(), i = Pipe(), o = Pipe()
+        p.executableURL = helper
+        p.arguments = ["serve"]
+        p.standardInput = i
+        p.standardOutput = o
+        p.standardError = FileHandle.nullDevice
+        o.fileHandleForReading.readabilityHandler = { h in
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.receive(data) } }
+        }
+        p.terminationHandler = { _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self.finish("The part that does the work stopped. Please reopen Berkelium Dive.") } }
+        }
+        try p.run()
+        process = p
+        input = i.fileHandleForWriting
+        sendPace()
+    }
+    private func sendPace() { send("pace", ["millis": pace]) }
+
+    func send(_ command: String, _ extra: [String: Any] = [:]) {
+        var message = extra
+        message["cmd"] = command
+        guard var data = try? JSONSerialization.data(withJSONObject: message) else { return }
+        data.append(10)
+        try? input?.write(contentsOf: data)
+    }
+
+    // MARK: From the worker
+
+    private func receive(_ data: Data) {
+        pending.append(data)
+        while let end = pending.firstIndex(of: 10) {
+            let line = pending[pending.startIndex..<end]
+            pending = Data(pending[pending.index(after: end)...])
+            if let event = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] { handle(event) }
+        }
+    }
+
+    func handle(_ e: [String: Any]) {
+        switch e["event"] as? String {
+        case "waking": waking = true
+        case "step":
+            waking = false
+            steps.append(Step(id: (steps.last?.id ?? 0) + 1, note: e["note"] as? String ?? ""))
+            if steps.count > 5 { steps.removeFirst() }
+        case "point":
+            if let at = e["at"] as? [Double], at.count == 4 { point(CGRect(x: at[0], y: at[1], width: at[2], height: at[3])) }
+        case "step_done":
+            if e["ok"] as? Bool == false, !steps.isEmpty { steps[steps.count - 1].failed = true }
+        case "question":
+            guard let kind = Question.Kind(rawValue: e["kind"] as? String ?? "") else { return }
+            armedAt = Date().addingTimeInterval(0.5)
+            question = Question(kind: kind, text: (e["why"] ?? e["question"]) as? String ?? "")
+            reveal()
+        case "finished":
+            let stopped = e["outcome"] as? String == "stopped", text = (e["message"] ?? e["why"]) as? String ?? ""
+            finish(stopped ? "Stopped." : text)
+            if !stopped, speaks { speaker.say(text) }
+        case "problem":
+            message = e["why"] as? String ?? ""
+        case "verified":
+            let open = e["open"] as? [String] ?? []
+            lock = open.isEmpty ? .proven(e["tried"] as? Int ?? 0) : .open(open)
+            if open.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 6) { if case .proven = self.lock { self.lock = .locked } }
+            }
+        case "status":
+            let first = !known
+            known = true
+            accessibility = e["accessibility"] as? Bool ?? false
+            if accessibility { refused = 0; reopen = false } else if AXIsProcessTrusted() { refused += 1; reopen = refused > 2 } else { refused = 0 }
+            watchForAccess()
+            idleMinutes = e["idle_minutes"] as? Int ?? 3
+            model = e["model"] as? String ?? ""
+            if let list = e["models"], let data = try? JSONSerialization.data(withJSONObject: list) {
+                models = (try? JSONDecoder().decode([Model].self, from: data)) ?? []
+            }
+            if first, !ready, !CommandLine.arguments.contains("--background") { openSetup() }
+        default: break
+        }
+    }
+
+    /// Notices by itself when the person flips the switch. Asking macOS costs
+    /// nothing, so the worker is only woken once the answer is yes.
+    private func watchForAccess() {
+        guard !accessibility, !reopen else { watching?.invalidate(); watching = nil; return }
+        guard watching == nil else { return }
+        watching = .scheduledTimer(withTimeInterval: 1.5, repeats: true) { _ in
+            MainActor.assumeIsolated { if AXIsProcessTrusted() { self.send("status") } }
+        }
+        watching?.tolerance = 0.5
+    }
+
+    private func finish(_ text: String) {
+        mode = .idle
+        talking = false
+        waking = false
+        point(nil)
+        stopping = false
+        question = nil
+        message = text
+        goal = ""
+        reveal()
+    }
+
+    // MARK: From the person
+
+    var ready: Bool { accessibility && !models.isEmpty }
+    var modelName: String { models.first { $0.path == model }?.name ?? "Choose one in Settings" }
+
+    /// The line that says what is happening right now.
+    var now: String? {
+        guard mode == .working else { return nil }
+        if stopping { return "Stopping" }
+        guard let s = steps.last else { return waking ? "Waking up" : "Thinking" }
+        return s.failed ? "Trying another way" : s.note
+    }
+
+    /// Loading the model starts when the person begins to ask.
+    func warm() { if mode == .idle, ready { send("warm") } }
+
+    /// Passes on what has been typed or said at each short pause, so the first
+    /// step is often worked out by the time the request is finished. Nothing is
+    /// done about it until then.
+    func hint() {
+        hinting?.invalidate()
+        let text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard mode != .working, ready, text.count > 5 else { return }
+        hinting = .scheduledTimer(withTimeInterval: 0.22, repeats: false) { _ in
+            MainActor.assumeIsolated { if self.mode != .working { self.send("hint", ["goal": text]) } }
+        }
+    }
+
+    /// Puts the last answer away, and stops reading it out.
+    func dismiss() {
+        speaker.stop()
+        message = ""
+    }
+
+    func start() {
+        let text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard mode != .working, !text.isEmpty else { return }
+        // Say what is missing instead of doing nothing. The words are kept.
+        guard ready else { talking = false; return openSetup() }
+        hinting?.invalidate()
+        goal = text
+        steps = []
+        dismiss()
+        mode = .working
+        send("start", ["goal": text])
+        if speaks { speaker.warm() }
+    }
+
+    func answer(_ yes: Bool, text: String? = nil) {
+        guard question != nil, !yes || Date() >= armedAt else { return }
+        question = nil
+        send("answer", text.map { ["yes": yes, "text": $0] } ?? ["yes": yes])
+    }
+
+    func stop() {
+        stopping = true
+        question = nil
+        send("stop")
+    }
+
+    func verify() {
+        if case .checking = lock { return }
+        lock = .checking
+        send("verify")
+    }
+
+    /// After an update macOS can keep showing the switch as on while ignoring
+    /// it, because it belongs to the old copy. Berkelium Dive drops its own dead entry,
+    /// so the switch that appears next is one that works. macOS refuses this
+    /// from inside the network lock, so it has to happen before locking.
+    static func dropDeadPermission() {
+        guard !AXIsProcessTrusted(), let me = Bundle.main.bundleIdentifier else { return }
+        let reset = Process()
+        reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        reset.arguments = ["reset", "Accessibility", me]
+        reset.standardOutput = FileHandle.nullDevice
+        reset.standardError = FileHandle.nullDevice
+        if (try? reset.run()) != nil { reset.waitUntilExit() }
+    }
+
+    func requestAccess() { _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) }
+
+    func requestHearing() {
+        if Voice.refused, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(url) }
+        Voice.request { self.hearing = Voice.ready }
+    }
+
+    func relaunch() {
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/bin/sh")
+        open.arguments = ["-c", "sleep 1; exec /usr/bin/open \"$0\"", Bundle.main.bundlePath]
+        try? open.run()
+        NSApp.terminate(nil)
+    }
+
+    /// Command-D, like the microphone button, swaps between talking and typing.
+    func swap() {
+        if mode == .listening { cancelListening() } else { beginListening() }
+    }
+
+    func beginListening() {
+        guard mode == .idle else { return }
+        guard ready else { return openSetup() }
+        speaker.stop()
+        send("warm")
+        guard Voice.ready else {
+            if Voice.refused { message = "I can’t hear you yet. Allow Microphone and Speech Recognition for Berkelium Dive in System Settings, under Privacy & Security." } else { requestHearing() }
+            return
+        }
+            do {
+                try self.voice.start { heard in
+                    switch heard {
+                    case .level(let v): self.level = v
+                    case .words(let text, let last):
+                        guard self.mode == .listening else { return }
+                        self.goal = text
+                        if last { self.mode = .idle; self.start() } else { self.hint() }
+                    case .nothing:
+                        if self.mode == .listening { self.mode = .idle; self.talking = false }
+                    }
+                }
+                self.goal = ""
+                self.message = ""
+                self.steps = []
+                self.talking = true
+                self.mode = .listening
+            } catch {
+                self.message = error.localizedDescription
+            }
+    }
+
+    func cancelListening() {
+        voice.cancel()
+        mode = .idle
+        talking = false
+        level = 0
+        goal = ""
+    }
+
+    func endListening() {
+        guard mode == .listening else { return }
+        level = 0
+        voice.finish()
+        // The last word usually lands at once. Don't wait long for it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {
+            guard self.mode == .listening, !self.goal.isEmpty, !self.voice.listening else { return }
+            self.voice.cancel()
+            self.mode = .idle
+            self.start()
+        }
+    }
+}
+
+/// Speech to text on this Mac only. If a language isn't available on the
+/// device, this fails rather than using Apple's servers.
+@MainActor
+final class Voice {
+    enum Heard { case words(String, last: Bool), level(Float), nothing }
+    struct Problem: LocalizedError { let errorDescription: String? }
+
+    private var engine: AVAudioEngine?
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+
+    static var ready: Bool { SFSpeechRecognizer.authorizationStatus() == .authorized && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
+    static var refused: Bool { [.denied, .restricted].contains(SFSpeechRecognizer.authorizationStatus()) || [.denied, .restricted].contains(AVCaptureDevice.authorizationStatus(for: .audio)) }
+
+    /// macOS asks for the two one after the other.
+    nonisolated static func request(_ then: @escaping @MainActor () -> Void) {
+        SFSpeechRecognizer.requestAuthorization { _ in
+            AVCaptureDevice.requestAccess(for: .audio) { _ in DispatchQueue.main.async { MainActor.assumeIsolated { then() } } }
+        }
+    }
+
+    func start(_ heard: @escaping @MainActor (Heard) -> Void) throws {
+        task?.cancel()
+        guard let recognizer = SFSpeechRecognizer(), recognizer.supportsOnDeviceRecognition else {
+            throw Problem(errorDescription: "On-device speech isn’t available for your Mac’s language, so I can’t listen without sending audio away.")
+        }
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.requiresOnDeviceRecognition = true
+        let engine = AVAudioEngine()
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0 else { throw Problem(errorDescription: "No microphone is available.") }
+        Voice.tap(engine.inputNode, format, request) { v in DispatchQueue.main.async { MainActor.assumeIsolated { heard(.level(v)) } } }
+        try engine.start()
+        self.engine = engine
+        self.request = request
+        task = recognizer.recognitionTask(with: request) { result, error in
+            let text = result?.bestTranscription.formattedString, last = result?.isFinal ?? false, failed = error != nil
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let text, !text.isEmpty { heard(.words(text, last: last)) } else if failed || last { heard(.nothing) }
+                }
+            }
+        }
+    }
+
+    /// Runs on the audio thread.
+    private nonisolated static func tap(_ node: AVAudioInputNode, _ format: AVAudioFormat, _ request: SFSpeechAudioBufferRecognitionRequest, _ level: @escaping @Sendable (Float) -> Void) {
+        node.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+            request.append(buffer)
+            guard let samples = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return }
+            let sum = (0..<Int(buffer.frameLength)).reduce(Float(0)) { $0 + samples[$1] * samples[$1] }
+            level(min(1, (sum / Float(buffer.frameLength)).squareRoot() * 9))
+        }
+    }
+
+    var listening: Bool { engine != nil }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        finish()
+    }
+
+    /// Turns the microphone off. The last words arrive shortly after.
+    func finish() {
+        engine?.stop()
+        engine?.inputNode.removeTap(onBus: 0)
+        engine = nil
+        request?.endAudio()
+        request = nil
+    }
+}
+
+/// Reads results out loud with a voice that lives on this Mac. It works inside
+/// the network lock, so what it says goes nowhere.
+@MainActor
+final class Speaker {
+    private lazy var speech = AVSpeechSynthesizer()
+    private lazy var voice = Speaker.best()
+
+    /// The best voice installed for this language. Better ones can be added in
+    /// System Settings, and are used from the next start.
+    static func best() -> AVSpeechSynthesisVoice? {
+        let code = AVSpeechSynthesisVoice.currentLanguageCode()
+        let better = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == code && $0.quality != .default }
+        return better.max { $0.quality.rawValue < $1.quality.rawValue } ?? AVSpeechSynthesisVoice(language: code)
+    }
+    var name: String { voice?.name ?? "None" }
+
+    private func line(_ text: String) -> AVSpeechUtterance {
+        let u = AVSpeechUtterance(string: text)
+        u.voice = voice
+        u.rate = AVSpeechUtteranceDefaultSpeechRate * 1.06
+        return u
+    }
+    /// The first words are slow to start, so say some to nobody beforehand.
+    func warm() { if !speech.isSpeaking { speech.write(line("Done")) { _ in } } }
+    func say(_ text: String) {
+        stop()
+        let short = Speaker.short(text)
+        if !short.isEmpty { speech.speak(line(short)) }
+    }
+    func stop() { speech.stopSpeaking(at: .immediate) }
+
+    /// Long answers are for reading. Only their start is spoken.
+    nonisolated static func short(_ text: String, most: Int = 200) -> String {
+        guard text.count > most else { return text }
+        var out = ""
+        text.enumerateSubstrings(in: text.startIndex..., options: .bySentences) { s, _, _, stop in
+            guard let s, out.isEmpty || out.count + s.count <= most else { stop = true; return }
+            out += s
+        }
+        return out.count > most * 2 ? String(out.prefix(most)) : out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

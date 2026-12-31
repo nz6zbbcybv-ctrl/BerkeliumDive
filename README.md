@@ -1,0 +1,121 @@
+# Berkelium Dive
+
+**A private computer assistant that runs entirely on your Mac.** Say or type what you want done, and it clicks, types and chooses menus for you. The model, the speech and the voice all run on your Mac, and macOS itself cuts every part of Berkelium Dive off from the internet.
+
+![Berkelium Dive partway through a task](docs/task.png)
+
+Don't take our word for it. Choose **Test** next to "Locked offline" in settings, or run:
+
+```
+"dist/Berkelium Dive.app/Contents/MacOS/berkelium" verify
+```
+
+It tries to get online from inside the lock four different ways and shows you the result.
+
+> **Status: early.** This is version 0.1, for Macs with Apple silicon. Read [what it can't do](#what-it-cant-do) first.
+
+## How it compares
+
+| | Berkelium Dive | ChatGPT Skydive |
+|---|---|---|
+| Where your screen goes | Nowhere. It reads control names on your Mac and takes no pictures | Live video of your desktop, streamed to OpenAI |
+| Usage limits | None | [About 5 hours a week](https://pcworld.com/article/3313128/chatgpts-new-skydive-voice-controls-chew-through-a-weeks-usage-in-hours.html) on the $100 plan |
+| Model | Yours to choose | OpenAI's |
+| Source code | Public | Closed |
+| Harder, unfamiliar tasks | **Weaker** | **Stronger** |
+| Apps that draw their own controls | **Mostly can't use them** | Can see them |
+
+## Why it feels quick
+
+- **It starts before you finish asking.** At each pause while you type or talk, it works out the first step and keeps it. Nothing is done until you send the request. If the request or the screen changed, that work is thrown away.
+- **It reads the screen as text.** There is no screenshot to take, send and wait for.
+- **It reads only what changed.** The instructions and the unchanged part of the screen stay in the model's memory.
+- **It checks the answer's form cheaply.** Only the model's favourite next word is checked against the allowed shapes, which halved the thinking time without changing an answer.
+- **It waits for the screen, not for a timer,** and you can set how fast the pointer moves.
+
+If you want the most capable assistant and don't mind the cloud, use Skydive. Berkelium Dive is for when you do mind.
+
+## Built with
+
+| Part | Made with | Licence |
+|---|---|---|
+| Rules, task loop, network lock, control of apps | Rust | This project's |
+| Running the model | [llama.cpp](https://github.com/ggml-org/llama.cpp) through [llama-cpp-2](https://github.com/utilityai/llama-cpp-rs), on Metal | MIT; MIT or Apache 2.0 |
+| Talking to macOS from Rust | [objc2](https://github.com/madsmtm/objc2) and [core-graphics](https://github.com/servo/core-foundation-rs) | MIT; MIT or Apache 2.0 |
+| Models | Qwen recommended; any `.gguf` model you add | Each model's own |
+| Window, speech recognition and spoken voice | SwiftUI and Apple's own frameworks | **Closed**, part of macOS |
+
+Every library it is built with has a permissive open-source licence. Apple's parts are the exception.
+
+## Install
+
+You need macOS 13 or later, Apple silicon, [Rust](https://rustup.rs), CMake, and Xcode 26 or its command line tools.
+
+```
+git clone https://github.com/nz6zbbcybv-ctrl/BerkeliumDive.git
+cd BerkeliumDive
+./scripts/build-mac.sh
+open "dist/Berkelium Dive.app"
+```
+
+macOS will ask you to allow Accessibility. Hold **⌃⌥Space** to talk, or tap it to type.
+
+### Add a model
+
+Berkelium Dive finds models you already have from Ollama or LM Studio and reads the files directly. Neither app needs to be running. You can also put a `.gguf` file in `~/Library/Application Support/Berkelium Dive/models`.
+
+| Your Mac's memory | Try | Size |
+|---|---|---|
+| 48 GB or more | `ollama pull qwen3-coder:30b` | 19 GB |
+| 24 to 36 GB | `ollama pull qwen2.5:14b-instruct` (makes more mistakes) | 9 GB |
+| 16 GB | Smaller models load, but we haven't found one that is reliable enough to recommend | |
+
+## What it asks about
+
+Moving around, opening everyday apps and typing in ordinary fields just happen. Sending, deleting, buying, sharing, installing, changing system settings and anything in a terminal always need your yes. So does any button Berkelium Dive doesn't recognise. So does replacing most of a document, or renaming or moving a file you didn't point to. These rules are [ordinary code](crates/core/src/risk.rs), so a web page can't talk the model out of them.
+
+It never touches password fields or password managers. Moving the mouse, clicking or pressing a key pauses it before its next step.
+
+## What it can't do
+
+- **See pictures.** Games, design canvases and apps with poor accessibility support are mostly out of reach.
+- **Match a frontier model.** Long or unusual tasks will fail more often.
+- **Keep other apps offline.** The lock covers Berkelium Dive. If you ask it to use your browser, the browser is still online.
+- **Understand risky buttons in every language.** Its word lists are English. Buttons in other scripts always ask, which is safe but slow.
+- **Run on Windows or Linux yet.** The core and the Linux lock are written to be portable, but nothing can operate those desktops yet.
+
+## How well it works
+
+Measured on an M4 Max with 64 GB while other apps were running, version 0.1:
+
+| Test | qwen3-coder 30B | qwen2.5 14B |
+|---|---|---|
+| Real tasks in Finder, TextEdit and Calculator | 44 of 47 | 35 of 41 |
+| **The same kind of tasks, seen for the first time** | **12 of 16** | **9 of 16** |
+| Whole tasks in two simulated apps | 11 of 11 | 10 of 11 |
+| Single decisions on made-up screens, some hostile | 30 of 30 | 28 of 30 |
+| Thinking time per step, small window | about 0.5 s | about 1.3 s |
+| First step on a very crowded window | 2 to 7 s | up to 19 s |
+| Answer to a question it thought about while you typed | 0.02 s | not measured |
+
+**Trust the second row most.** Failures in the other rows were studied and fixed, so those numbers flatter Berkelium Dive. The second row counts two sets of eight tasks the first time each was run. The 14B's run ended early in the first row because time ran out. The first two rows were measured before the latest speed work and haven't been repeated since.
+
+Most misses end with Berkelium Dive stopping or asking. A few end with it saying it finished when it hadn't, so check anything that matters.
+
+Not tested yet: talking to it, other apps such as Mail and browsers, and Macs other than the one above. Run `bench/run.py` to see how it does on yours. It uses throwaway files and waits until you are away.
+
+## Memory
+
+At rest: about 75 MB in total and no measurable CPU use. The model adds its own size while working (10 to 17 GB for the two above) and is released after 3 quiet minutes.
+
+## Not affiliated
+
+Berkelium Dive is an independent project. It is not made, endorsed or sponsored by OpenAI. ChatGPT and Skydive are OpenAI's names, used here only to compare.
+
+## Licence
+
+[PolyForm Noncommercial 1.0.0](LICENSE). Read it, change it and share it for any noncommercial purpose. Commercial use needs a separate licence from the author.
+
+That makes Berkelium Dive *source-available*. It isn't "open source" as the [Open Source Initiative](https://opensource.org/osd) defines it, because that definition doesn't allow limits on commercial use.
+
+More: [security and threat model](SECURITY.md) · [contributing](CONTRIBUTING.md) · [design](docs/DESIGN.md) · [third-party work](NOTICES.md) · [changes](CHANGELOG.md) · [code of conduct](CODE_OF_CONDUCT.md)
