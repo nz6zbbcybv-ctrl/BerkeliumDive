@@ -160,6 +160,9 @@ impl Agent<'_> {
                 repeats += 1;
                 not = Some(step.action.clone());
                 history.push("That same step was just tried and changed nothing. Choose a different one.".into());
+                if repeats >= 2 && wrote && saved && wants_saving(goal) {
+                    return Ok(Outcome::Done { message: "I made the change and saved it. Have a quick look, because I wasn’t sure whether anything else was needed.".into() });
+                }
                 if repeats >= 2 {
                     return Err("I tried a few ways and none of them worked.".into());
                 }
@@ -212,6 +215,7 @@ impl Agent<'_> {
                 // risky is asked about by the rules, not by the model.
                 Action::AskUser { question } if !permitted && seeks_leave(question) => {
                     permitted = true;
+                    not = Some(step.action.clone());
                     history.push("You were about to ask whether to do what the person already asked for. They want it. Take the next step, or if the screen above gives the answer, say it with done.".into());
                     last = None;
                     continue;
@@ -261,6 +265,14 @@ impl Agent<'_> {
                 }
                 _ => false,
             };
+            // One copy is enough unless they asked for more.
+            let copying = matches!(&step.action, Action::PressKeys { .. }) && twice && !screen.window.is_empty() && summary(&step.action, &screen).starts_with("Pressed cmd+d");
+            if copying && !several(goal) {
+                history.push("The copy is already made, so a second one would be a mistake. Do the next part of the goal, or use done.".into());
+                not = Some(step.action.clone());
+                last = Some(here);
+                continue;
+            }
             if twice {
                 if !doubted && history.last().is_some_and(|h| h.contains("it worked")) {
                     doubted = true;
@@ -524,6 +536,11 @@ fn aim(action: &mut Action, screen: &Screen) {
         Action::MoveFile { id, into } => { fix(id); fix(into) }
         _ => {}
     }
+}
+
+/// Wants more than one of something.
+fn several(goal: &str) -> bool {
+    goal.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| ["twice", "copies", "duplicates", "both", "each", "every", "all", "times", "two", "three", "four", "five", "files"].contains(&w) || w.parse::<u32>().is_ok_and(|n| n > 1))
 }
 
 /// Asks for permission, not for a detail.

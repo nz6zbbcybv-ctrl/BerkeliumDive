@@ -35,6 +35,8 @@ pub struct MacDesktop {
     page: bool,
     /// The last step may have opened something in another app.
     opening: bool,
+    /// Finder shows a new copy or folder up to a second after it is made.
+    slow: bool,
 }
 
 impl Default for MacDesktop {
@@ -78,6 +80,7 @@ impl MacDesktop {
             before: None,
             page: false,
             opening: false,
+            slow: false,
         }
     }
 
@@ -215,6 +218,12 @@ impl Desktop for MacDesktop {
             Some((at, screen)) if at.elapsed() < Duration::from_millis(250) => screen,
             _ => self.read()?,
         };
+        // A file that has only just appeared has no name for a moment.
+        let until = Instant::now() + Duration::from_millis(1200);
+        while nameless(&screen) && Instant::now() < until {
+            sleep(Duration::from_millis(100));
+            screen = self.read()?;
+        }
         // A page that has only just opened says nothing for a moment.
         let until = Instant::now() + Duration::from_millis(1500);
         while !self.page && BROWSERS.contains(&screen.app_id.as_str()) && Instant::now() < until {
@@ -243,6 +252,11 @@ impl Desktop for MacDesktop {
         self.opening = match action {
             Action::PressKeys { keys } => parse_keys(keys).is_some_and(|(m, k)| k == "o" && m == ["cmd"]),
             Action::ChooseMenu { path } => path.last().is_some_and(|p| p.starts_with("Open")),
+            _ => false,
+        };
+        self.slow = seen.app_id == "com.apple.finder" && match action {
+            Action::PressKeys { keys } => parse_keys(keys).is_some_and(|(m, k)| (m == ["cmd"] && ["d", "o", "up"].contains(&k.as_str())) || (m == ["cmd", "shift"] && k == "n")),
+            Action::ChooseMenu { path } => path.last().is_some_and(|p| ["Duplicate", "New Folder", "Open", "Enclosing Folder"].contains(&p.as_str())),
             _ => false,
         };
         if running(pid).map(|r| r.1).as_deref() != Some(&seen.app_id) {
@@ -529,7 +543,7 @@ impl Desktop for MacDesktop {
             let now = self.read().ok();
             // Most steps show at once. One that has shown nothing yet gets
             // longer, because the app may only be slow.
-            let waiting = now == self.before && began.elapsed() < Duration::from_millis(260);
+            let waiting = now == self.before && began.elapsed() < Duration::from_millis(if self.slow { 1500 } else { 260 });
             if now == last && !waiting {
                 break;
             }
@@ -778,6 +792,10 @@ mod tests {
         assert_eq!(swap("Tuesday", "x"), None);
         assert_eq!(swap("  ", "x"), None);
     }
+}
+
+fn nameless(s: &Screen) -> bool {
+    s.app_id == "com.apple.finder" && s.elements.iter().any(|e| matches!(e.role.as_str(), "row" | "image") && e.name.is_empty() && e.value == "selected") && !s.elements.iter().any(|e| e.focused)
 }
 
 fn plain(s: &str) -> String {

@@ -63,7 +63,7 @@ pub fn user(goal: &str, history: &[String], screen: &Screen) -> String {
         if is_question(goal) {
             "This is a question. If the answer is on the screen above, or is something you simply know, use done and say it now. The list above is complete unless it says there is more."
         } else if !history.is_empty() && goal.to_lowercase().contains("tell me") {
-            "If the steps are done and the screen above holds what they want to know, use done and say it now. If they ask whether something is there and it is not listed, say it is not there. Otherwise choose the next step."
+            "If a part of the goal is still to do, choose the next step, using what the steps above already told you. If only the answer is left, use done and say it. If they ask whether something is there and it is not listed, say it is not there."
         } else {
             "If the screen already shows the finished result, use done. Otherwise choose the next step."
         }

@@ -54,7 +54,9 @@ impl Screen {
                         e.name = FILES.into();
                     }
                 } else if files && matches!(e.role.as_str(), "row" | "image") {
-                    e.role = "file".into();
+                    // Icons don't say which they are.
+                    let plain = e.role == "image" && !e.name.contains('.');
+                    e.role = if plain { "folder or file" } else { "file" }.into();
                 }
             }
             if plain.elements.iter().any(|e| e.name == FILES) {
@@ -85,7 +87,7 @@ impl Screen {
                 Some(s) => { s.1 += 1; s.1 }
                 None => { seen.push((key, 1)); 1 }
             };
-            let listed = matches!(e.role.as_str(), "row" | "file" | "cell" | "link" | "button" | "image" | "menu item") || (matches!(e.role.as_str(), "text" | "words") && !asks);
+            let listed = matches!(e.role.as_str(), "row" | "file" | "folder or file" | "cell" | "link" | "button" | "image" | "menu item") || (matches!(e.role.as_str(), "text" | "words") && !asks);
             if listed && n > LISTED && e.value != "selected" {
                 cut.push((e, key));
             }
@@ -122,7 +124,7 @@ impl Screen {
         }
         self.elements.iter().filter(|e| keep(e) && !(sums && KEYPAD.contains(&e.name.as_str()))).for_each(|e| out += &line(e));
         out += tail;
-        let files = self.elements.iter().any(|e| e.role == "file" || (e.role == "part" && e.name.ends_with(" view")));
+        let files = self.elements.iter().any(|e| e.role.ends_with("file") || (e.role == "part" && e.name.ends_with(" view")));
         if self.app_id == "com.apple.finder" && !files && !self.partial && !self.window.starts_with('(') {
             out += "(no files are listed in this folder)\n";
         }
