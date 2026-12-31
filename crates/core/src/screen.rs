@@ -115,13 +115,17 @@ impl Screen {
         // The keys are left out because pressing them one by one goes wrong.
         let sums = self.app_id == "com.apple.calculator";
         if sums {
-            out += "To work something out, use press_keys with the whole sum ending in =, such as 48*17=\n";
+            out += "To work something out, use press_keys with the whole sum ending in =, such as 48*17= or 5+6+7=\n";
         }
         if self.app_id == "com.apple.finder" {
-            out += "To rename a file or folder: use set_text on it with the new name.\n";
+            out += "To rename a file or folder: use set_text on it with the new name. To duplicate the selected file: press cmd+d. To go up to the folder this one is in: press cmd+up.\n";
         }
         self.elements.iter().filter(|e| keep(e) && !(sums && KEYPAD.contains(&e.name.as_str()))).for_each(|e| out += &line(e));
         out += tail;
+        let files = self.elements.iter().any(|e| e.role == "file" || (e.role == "part" && e.name.ends_with(" view")));
+        if self.app_id == "com.apple.finder" && !files && !self.partial && !self.window.starts_with('(') {
+            out += "(no files are listed in this folder)\n";
+        }
         if self.partial {
             out += "(more not shown; scroll to see it)\n";
         }

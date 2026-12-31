@@ -23,7 +23,7 @@ def running(name): return bool(pids(name))
 QUIET = float(os.environ.get("QUIET", 60))         # Seconds without input before the first task.
 PATIENCE = float(os.environ.get("PATIENCE", 900))  # Seconds to keep waiting for that, over the whole run.
 # File tasks whose wording doesn't say "Finder".
-ON_FILES = ("rename short", "file it", "tidy up", "parent", "rename dir", "two files", "look inside", "copy rename", "do not", "general", "newest name", "nested", "find name", "three out", "go deep")
+ON_FILES = ("rename short", "file it", "tidy up", "parent", "rename dir", "two files", "look inside", "copy rename", "do not", "general", "newest name", "nested", "find name", "three out", "go deep", "keep one", "empty", "two names", "copy up")
 WEB = os.environ.get("WEB") == "1"
 APPS = ("Calculator", "TextEdit", "Font Book") + (("Safari",) if WEB else ())
 
@@ -119,6 +119,17 @@ def main():
 <p><label><input type="checkbox" onchange="s.textContent='Waterproof is '+(this.checked?'on':'off')"> Waterproof only</label></p><p id="s">Waterproof is off</p>
 <p><button onclick="h.hidden=!h.hidden">Opening hours</button></p><p id="h" hidden>Monday to Saturday from 9. Sunday from 11.</p>
 <p><a href="about.html">About us</a></p>""")
+    shots = fresh("Shots", {"one.png": "a", "two.png": "b", "todo.md": "c"}); (shots / "Pictures").mkdir(); (shots / "Empty").mkdir()
+    pair = fresh("Pair", {"a.txt": "a", "b.txt": "b"}); (pair / "Inner").mkdir()
+    menu = write("menu.txt", "Soup\nSalad\nPasta\nCake"); menu2 = write("fruit.txt", "Pear\nApple\nFig")
+    meter = write("meter.txt", "March 14205\nApril 14591"); tip = write("tip.txt", "")
+    write("story.html", "<title>Our story</title><h1>Our story</h1><p>We opened in Bergen in 1998.</p>")
+    cafe = write("cafe.html", """<title>Cafe</title><h1>Menu</h1>
+<table><tr><td>Coffee</td><td>45 kr</td></tr><tr><td>Tea</td><td>38 kr</td></tr><tr><td>Cocoa</td><td>52 kr</td></tr></table>
+<p><label>Name <input></label> <label>Guests <input></label></p>
+<p><label><input type="radio" name="s" onchange="q.textContent='Seat: garden'"> Garden seat</label> <label><input type="radio" name="s" onchange="q.textContent='Seat: window'"> Window seat</label></p><p id="q">Seat: none</p>
+<p><button onclick="g.hidden=false">Show allergens</button></p><p id="g" hidden>Cake: eggs, almonds. Bread: wheat.</p>
+<p><a href="story.html">Our story</a></p>""")
     was_list = True
     def note_view():
         nonlocal was_list
@@ -191,6 +202,20 @@ def main():
         "chain sum":  (lambda: None, "Use Calculator to add 125, 250 and 375", lambda o: "750" in last(o)),
         "split bill": (lambda: None, "Four of us share a bill of 186. Use Calculator to work out what each of us pays", lambda o: "46.5" in last(o)),
         "sum to file":(lambda: show(answer, "TextEdit"), "Work out 365 times 24 in Calculator, then type the answer into the open TextEdit document hours.txt and save it", lambda o: answer.read_text().strip().replace(",", "") == "8760"),
+        # A second unseen set, written after the fixes the first one led to, and before running any of these.
+        "keep one":   (lambda: show(shots), "Move the two png files into Pictures and leave the rest", lambda o: count(shots / "Pictures") == 2 and (shots / "todo.md").exists()),
+        "empty":      (lambda: show(shots / "Empty"), "Are there any files in this folder?", lambda o: "no" in last(o).lower()),
+        "two names":  (lambda: show(pair), "Rename a.txt to first.txt and b.txt to second.txt", lambda o: (pair / "first.txt").exists() and (pair / "second.txt").exists()),
+        "copy up":    (lambda: show(pair / "Inner"), "Go up one folder and tell me how many text files are there", lambda o: any(w in last(o).lower() for w in ("2", "two"))),
+        "remove both":(lambda: show(menu, "TextEdit"), "Remove Soup from the menu in the open TextEdit document and save it", lambda o: menu.read_text().strip() == "Salad\nPasta\nCake"),
+        "difference": (lambda: show(meter, "TextEdit"), "Use Calculator to work out how much the meter in the open TextEdit document went up, from March to April", lambda o: "386" in last(o)),
+        "swap order": (lambda: show(menu2, "TextEdit"), "Sort the lines in the open TextEdit document alphabetically and save it", lambda o: menu2.read_text().strip() == "Apple\nFig\nPear"),
+        "tip":        (lambda: show(tip, "TextEdit"), "Use Calculator to work out 15 percent of 80, write the answer in the open TextEdit document tip.txt and save it", lambda o: tip.read_text().strip() in ("12", "12.0")),
+        "web price":  (lambda: show(cafe, "Safari"), "Which drink on this page is the cheapest?", lambda o: "tea" in last(o).lower()),
+        "web fill":   (lambda: show(cafe, "Safari"), "Put Mira in the Name box and 4 in the Guests box on this page", lambda o: (lambda t: "Mira" in t and '= "4"' in t)(sh(APP, "look").stdout)),
+        "web choose": (lambda: show(cafe, "Safari"), "Choose Window seat on this page", lambda o: "seat: window" in sh(APP, "look").stdout.lower()),
+        "web more":   (lambda: show(cafe, "Safari"), "Press Show allergens on this page and tell me what the cake contains", lambda o: "almond" in last(o).lower()),
+        "web back":   (lambda: show(cafe, "Safari"), "Follow the Our story link and tell me which city the cafe is in", lambda o: "Bergen" in last(o)),
         # Web pages, from a file on this Mac. Only when asked for with WEB=1, in Safari, and only if it isn't open.
         "web read":   (lambda: show(page, "Safari"), "What does the large tent cost on this page?", lambda o: "240" in last(o)),
         "web type":   (lambda: show(page, "Safari"), "Type Oslo into the City box on this page", lambda o: "Oslo" in sh(APP, "look").stdout),

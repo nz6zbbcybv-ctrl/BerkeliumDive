@@ -123,6 +123,18 @@ fn said(goal: &str, name: &str) -> bool {
     !name.is_empty() && goal.to_lowercase().contains(&name.to_lowercase())
 }
 
+/// The person named this very control, whole words and all, so pressing it is
+/// what they asked for. Never enough for anything risky, unreadable, or in an
+/// app that runs commands, nor when they may be saying what not to press.
+fn named(goal: &str, name: &str, screen: &Screen) -> bool {
+    let (goal, name) = (words(goal), words(name));
+    let unsure = goal.iter().any(|w| ["not", "never", "without", "except", "avoid"].contains(&w.as_str()) || w.ends_with("n't"));
+    !unsure && !is(&screen.app_id, SHELLS) && screen.app_id != "com.apple.systempreferences"
+        && name.iter().map(String::len).sum::<usize>() > 3
+        && name.iter().all(|w| w.is_ascii()) && has(&name.join(" "), RISKY).is_none()
+        && goal.windows(name.len()).any(|w| w == name)
+}
+
 /// Words that ask for a text to end up different.
 const REWRITES: &[&str] = &["replace", "change", "rewrite", "translate", "shorten", "summarize", "summarise", "fix", "correct", "clear", "reword", "convert", "turn", "says", "sort", "reverse"];
 
@@ -192,6 +204,8 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
             None => Risk::Never("That control is no longer there.".into()),
             Some(e) if passive(e) => Risk::Fine,
             Some(_) if app == "com.apple.systempreferences" => ask(format!("Change “{}” in System Settings?", e_name(screen, *id))),
+            // Words read from a picture are too uncertain for this.
+            Some(e) if e.role != "words" && named(goal, &e.name, screen) && has(&e.name, RISKY).is_none() => Risk::Fine,
             // Following a link loads an address chosen by whoever wrote the page.
             Some(e) if e.role == "link" => match has(&e.name, RISKY) {
                 Some(_) => control(&e.name, "link", screen),
@@ -238,6 +252,8 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
             }
             Some(_) if new.contains('\n') && !is(app, QUIET) => ask(format!("Type this? The line breaks could send it.\n{new}")),
             Some(_) if old.chars().count() > 80 && new.chars().count() * 2 < old.chars().count() => ask(format!("Remove this text?\n{old}")),
+            // They named the words and asked for them to go. It can be undone.
+            Some(_) if new.is_empty() && said(goal, old.trim()) && old.trim().chars().count() > 1 && has(goal, &["remove", "delete", "take", "drop", "cross", "strike", "erase"]).is_some() => Risk::Fine,
             Some(_) if new.is_empty() => ask(format!("Remove “{old}”?")),
             Some(_) => Risk::Fine,
         },
@@ -319,6 +335,36 @@ mod tests {
             assert!(asks(click("com.apple.finder", "button", name)), "{name}");
             assert!(asks(click("com.apple.mail", "button", name)), "{name}");
         }
+    }
+
+    #[test]
+    fn a_control_the_person_named_is_pressed_unless_it_is_risky() {
+        let press = |goal: &str, role: &str, name: &str, app: &str| assess(&Action::Click { id: 1 }, &screen(app, role, name), goal);
+        let web = "com.apple.Safari";
+        assert_eq!(press("Tick Waterproof only on this page", "checkbox", "Waterproof only", web), Risk::Fine);
+        assert_eq!(press("Follow the About us link", "link", "About us", web), Risk::Fine);
+        for (goal, name, app) in [
+            ("Press Buy now", "Buy now", web),                    // Risky, however it was asked for.
+            ("Follow the Sign up link", "Sign up", web),
+            ("Don't tick Waterproof only", "Waterproof only", web),
+            ("Go to the shop", "Go", web),                         // Too short to mean anything.
+            ("What are the opening times", "Opening hours", web),  // Not what they said.
+            ("Open the waterproofonly page", "Waterproof only", web),
+            ("Press Wibble mode", "Wibble mode", "com.apple.Terminal"),
+            ("Press Wibble mode", "Wibble mode", "com.apple.systempreferences"),
+        ] {
+            assert!(matches!(press(goal, "button", name, app), Risk::Ask { .. }), "{goal}");
+        }
+    }
+
+    #[test]
+    fn words_they_asked_to_remove_go_without_asking() {
+        let mut s = screen("com.apple.TextEdit", "text area", "");
+        s.elements[0].value = "Lena\nOmar\nPriya".into();
+        let cut = |goal: &str| assess(&Action::ReplaceText { id: 1, old: "Omar".into(), new: "".into() }, &s, goal);
+        assert_eq!(cut("Take Omar off the list"), Risk::Fine);
+        assert!(matches!(cut("Tidy the list"), Risk::Ask { .. }));
+        assert!(matches!(cut("Remove Lena"), Risk::Ask { .. }));
     }
 
     #[test]

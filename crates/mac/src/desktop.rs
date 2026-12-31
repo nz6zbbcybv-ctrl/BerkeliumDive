@@ -11,6 +11,7 @@ use std::process::Command;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+const BROWSERS: &[&str] = &["com.apple.Safari", "com.google.Chrome", "org.mozilla.firefox", "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser"];
 const MAX_ELEMENTS: usize = 400;
 const MAX_VISITS: usize = 4000;
 const MAX_DEPTH: usize = 40;
@@ -30,6 +31,8 @@ pub struct MacDesktop {
     /// The screen the last action was chosen on.
     before: Option<Screen>,
     recent: Option<(Instant, Screen)>,
+    /// Whether the last look found anything inside a web page.
+    page: bool,
     /// The last step may have opened something in another app.
     opening: bool,
 }
@@ -53,6 +56,7 @@ struct Walk<'a> {
     focus: Option<Node>,
     /// Inside a web page, where a list can be endless.
     web: bool,
+    page: bool,
     scroll: bool,
     /// Inside an ordinary app's list, which is read to its end.
     list: bool,
@@ -72,6 +76,7 @@ impl MacDesktop {
             inner: CFArray::from_CFTypes(&["AXRole", "AXSubrole", "AXValue", "AXDescription", "AXChildren"].map(CFString::from_static_string)),
             recent: None,
             before: None,
+            page: false,
             opening: false,
         }
     }
@@ -118,6 +123,7 @@ impl MacDesktop {
             partial: false,
             focus: app.node("AXFocusedUIElement").filter(|n| matches!(n.text("AXRole").as_str(), "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")),
             web: false,
+            page: false,
             scroll: false,
             list: false,
             ended: false,
@@ -131,6 +137,7 @@ impl MacDesktop {
         }
         screen.elements = walk.out;
         screen.partial = walk.partial;
+        self.page = walk.page;
         self.nodes = walk.nodes;
         Ok(screen)
     }
@@ -208,6 +215,12 @@ impl Desktop for MacDesktop {
             Some((at, screen)) if at.elapsed() < Duration::from_millis(250) => screen,
             _ => self.read()?,
         };
+        // A page that has only just opened says nothing for a moment.
+        let until = Instant::now() + Duration::from_millis(1500);
+        while !self.page && BROWSERS.contains(&screen.app_id.as_str()) && Instant::now() < until {
+            sleep(Duration::from_millis(120));
+            screen = self.read()?;
+        }
         self.sights = match self.pid {
             Some(pid) if eyes::wanted(&screen) => eyes::read(pid),
             _ => vec![],
@@ -337,6 +350,7 @@ impl Desktop for MacDesktop {
                 let before = node.text("AXValue");
                 // The model is shown line breaks as spaces.
                 let Some(spots) = find_words(&before, old) else { return Err(format!("\"{old}\" isn't in that text.")) };
+                let spots = if new.is_empty() { whole_lines(&before, spots) } else { spots };
                 let after = splice(&before, &spots, new);
                 node.set_flag("AXFocused", true);
                 // Last one first, so the earlier positions stay right. Changing
@@ -587,6 +601,7 @@ impl Walk<'_> {
                 self.nodes.push(node.clone());
                 self.out.push(Element { id: self.nodes.len() as u32, role: role.into(), name, value, enabled, secure, focused });
                 inside = !whole;
+                self.page |= self.web;
             }
         }
         if inside {
@@ -715,6 +730,18 @@ fn find_words(text: &str, old: &str) -> Option<Vec<(usize, usize)>> {
     (!spots.is_empty()).then_some(spots)
 }
 
+/// Taking away all of a line takes its line break too, so no gap is left.
+fn whole_lines(text: &str, spots: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    spots.into_iter().map(|(a, b)| {
+        let (starts, rest) = (a == 0 || text[..a].ends_with('\n'), &text[b..]);
+        match (starts, rest.starts_with('\n'), rest.is_empty()) {
+            (true, true, _) => (a, b + 1),
+            (true, _, true) if a > 0 => (a - 1, b),
+            _ => (a, b),
+        }
+    }).collect()
+}
+
 /// The prompt swaps a few characters that could confuse the model.
 fn same_char(real: char, shown: char) -> bool {
     real == shown || matches!((real, shown), ('"', '\'') | ('<', '‹') | ('>', '›') | ('[', '(') | (']', ')') | ('’', '\'') | ('“' | '”', '\''))
@@ -733,6 +760,14 @@ fn splice(text: &str, spots: &[(usize, usize)], new: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_line_leaves_no_gap() {
+        let cut = |old: &str| { let t = "Lena\nOmar\nPriya Omar"; splice(t, &whole_lines(t, find_words(t, old).unwrap()), "") };
+        assert_eq!(cut("Omar"), "Lena\nPriya ");
+        assert_eq!(cut("Priya Omar"), "Lena\nOmar");
+        assert_eq!(cut("Lena"), "Omar\nPriya Omar");
+    }
 
     #[test]
     fn changes_only_the_words_asked_for() {
