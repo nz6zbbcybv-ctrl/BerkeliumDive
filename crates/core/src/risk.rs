@@ -287,7 +287,7 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
         Action::GoTo { path } if screen.panel.is_some() && path.starts_with(['/', '~']) => Risk::Fine,
         Action::GoTo { .. } => Risk::Never("go_to needs a full path, and works only in a window for opening or saving files.".into()),
         Action::ClickSeen { .. } | Action::DragSeen { .. } if screen.picture.is_none() => Risk::Never("There is no picture of this window.".into()),
-        Action::ClickSeen { what, .. } if has(what, RISKY).is_some() => ask(format!("Press {what}?")),
+        Action::ClickSeen { what, .. } if has(&plainly(what), RISKY).is_some() => ask(format!("Press {what}?")),
         Action::ClickSeen { what, .. } => Risk::Ask { why: format!("Press {what}? I found it in a picture, so I can’t be sure."), once_per_task: true },
         Action::DragSeen { what, onto, .. } => Risk::Ask { why: format!("Drag {what} onto {onto}?"), once_per_task: true },
         Action::TypeText { text } if is(app, SHELLS) => ask(format!("Type this into {}, where it could run?\n{text}", screen.app)),
@@ -427,6 +427,18 @@ fn gives_access(action: &Action, screen: &Screen) -> Option<String> {
     yes.then(|| crate::screen::clean(asked, 120))
 }
 
+/// Descriptions of a picture say "an empty text box" or "the end of the track".
+/// There the word describes a thing. On a button it would be an order.
+fn plainly(what: &str) -> String {
+    let w = words(what);
+    w.iter().enumerate().filter(|(i, x)| {
+        let before = i.checked_sub(1).and_then(|i| w.get(i)).map(String::as_str).unwrap_or("");
+        let after = w.get(i + 1).map(String::as_str).unwrap_or("");
+        let thing = ["text", "space", "area", "box", "timeline", "track", "field", "square", "rectangle", "frame", "black", "white", "grey", "gray"].contains(&after);
+        !((x.as_str() == "empty" && (thing || ["an", "the"].contains(&before))) || (x.as_str() == "end" && ["the", "right", "left"].contains(&before)))
+    }).map(|(_, x)| x.as_str()).collect::<Vec<_>>().join(" ")
+}
+
 /// Pressing Open on a whole disk or home folder hands all of it to the app. An
 /// app's request for "a folder" often starts there. Asked about in every mode.
 fn shares_everything(action: &Action, screen: &Screen) -> Option<String> {
@@ -455,8 +467,9 @@ fn lasting(action: &Action, screen: &Screen) -> bool {
         Action::OpenApp { .. } | Action::GoTo { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::Scroll { .. } => false,
         _ if is(app, SHELLS) => true,
         Action::Click { id } => screen.element(*id).is_none_or(|e| risky(&e.name)),
-        Action::ClickSeen { what, .. } => risky(what),
-        Action::DragSeen { what, onto, .. } => risky(what) || has(onto, &["trash", "bin", "delete", "send", "share", "install", "buy"]).is_some(),
+        Action::ClickSeen { what, .. } => risky(&plainly(what)),
+        // Where it lands decides what a drag does.
+        Action::DragSeen { onto, .. } => has(onto, &["trash", "bin", "delete", "send", "share", "install", "buy"]).is_some(),
         Action::TypeText { text } | Action::SetText { text, .. } | Action::ReplaceText { new: text, .. } => text.contains('\n') && !is(app, QUIET),
         Action::MoveFile { into, .. } => screen.element(*into).is_none_or(|e| matches!(file_name(e).to_lowercase().as_str(), "trash" | "bin")),
         Action::ChooseMenu { path } => path.iter().any(|p| risky(p)) || (app == "com.apple.finder" && path.iter().any(|p| has(p, &["open"]).is_some())),
@@ -540,6 +553,10 @@ mod tests {
         s.picture = crate::sight::Picture::new(10, 10, vec![0; 300], [0., 0., 10., 10.]);
         assert!(matches!(assess(&press("the play button"), &s, "Press play"), Risk::Ask { .. }));
         assert_eq!(assess_as(Mode::Full, &press("the blade, which looks like: a razor blade tool"), &s, ""), Risk::Fine);
+        assert_eq!(assess_as(Mode::Full, &press("the title, which looks like: an empty text box at the end of the row"), &s, ""), Risk::Fine);
+        for real in ["Empty Trash", "the bin, which looks like: Empty the bin", "End call"] {
+            assert!(matches!(assess_as(Mode::Full, &press(real), &s, ""), Risk::Ask { .. }), "{real}");
+        }
         // The second look counts even if the model called it something else.
         assert!(matches!(assess_as(Mode::Full, &press("the play button, which looks like: Delete, a bin icon"), &s, ""), Risk::Ask { once_per_task: false, .. }));
         let vault = Screen { app_id: "com.apple.Passwords".into(), ..s.clone() };

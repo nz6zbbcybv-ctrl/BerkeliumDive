@@ -41,6 +41,8 @@ pub struct MacDesktop {
     folder: Option<String>,
     /// The app and window last found to describe itself well.
     fluent: Option<(String, String)>,
+    /// An app known to draw much of its own window.
+    draws: Option<String>,
 }
 
 impl Default for MacDesktop {
@@ -87,6 +89,7 @@ impl MacDesktop {
             slow: false,
             folder: None,
             fluent: None,
+            draws: None,
         }
     }
 
@@ -106,17 +109,7 @@ impl MacDesktop {
         // Electron apps only describe themselves when asked to.
         app.set_flag("AXManualAccessibility", true);
 
-        // Some apps keep a tiny helper window that can take the focus.
-        let real = |w: &Node| as_rect(&w.get("AXPosition"), &w.get("AXSize")).is_none_or(|r| r.size.width > 90. && r.size.height > 50.);
-        // A message that blocks the rest of the app comes first, whatever has the focus.
-        let focused = app.node("AXFocusedWindow").filter(real);
-        let blocks = |w: &Node| w.flag("AXModal") == Some(true);
-        let window = focused.clone().filter(blocks)
-            .or_else(|| app.nodes("AXWindows").into_iter().find(|w| real(w) && blocks(w)))
-            .or(focused)
-            .or_else(|| app.node("AXMainWindow").filter(real))
-            .or_else(|| app.nodes("AXWindows").into_iter().find(real))
-            .or_else(|| app.node("AXFocusedWindow"));
+        let window = window_of(&app);
         let mut screen = Screen { app: name, app_id: id, ..Default::default() };
         if let Some(bar) = app.node("AXMenuBar") {
             screen.menus = bar.nodes("AXChildren").iter().skip(1).map(|m| m.text("AXTitle")).filter(|t| !t.is_empty()).collect();
@@ -270,11 +263,18 @@ impl Desktop for MacDesktop {
                 if self.fluent.as_ref() == Some(&here) || (self.page && BROWSERS.contains(&screen.app_id.as_str())) {
                     (vec![], None)
                 } else {
+                    bring_out(&Node::app(pid), pid);
                     let seen = eyes::read(pid);
-                    if eyes::silent(&screen) || eyes::leaves_out(&screen, &seen.0) {
+                    // An app that left things out once draws itself, whatever is showing now.
+                    if self.draws.as_ref() == Some(&here.0) || eyes::silent(&screen) || eyes::leaves_out(&screen, &seen.0) {
+                        if !eyes::silent(&screen) {
+                            self.draws = Some(here.0);
+                        }
                         seen
                     } else {
-                        self.fluent = Some(here);
+                        if eyes::speaks_fully(&screen, &seen.0) {
+                            self.fluent = Some(here);
+                        }
                         (vec![], None)
                     }
                 }
@@ -1009,6 +1009,38 @@ fn first_file(folder: &str) -> Option<String> {
     all.into_iter().next()
 }
 
+/// The window to work in.
+fn window_of(app: &Node) -> Option<Node> {
+        // Some apps keep a tiny helper window that can take the focus.
+        let real = |w: &Node| as_rect(&w.get("AXPosition"), &w.get("AXSize")).is_none_or(|r| r.size.width > 90. && r.size.height > 50.);
+        // A message that blocks the rest of the app comes first, whatever has the focus.
+        let focused = app.node("AXFocusedWindow").filter(real);
+        let blocks = |w: &Node| w.flag("AXModal") == Some(true);
+        focused.clone().filter(blocks)
+            .or_else(|| app.nodes("AXWindows").into_iter().find(|w| real(w) && blocks(w)))
+            .or(focused)
+            .or_else(|| app.node("AXMainWindow").filter(real))
+            .or_else(|| app.nodes("AXWindows").into_iter().find(real))
+            .or_else(|| app.node("AXFocusedWindow"))
+}
+
+/// Stage Manager, or another app, can keep a window out of reach. Brings it
+/// forward before looking at it.
+fn bring_out(app: &Node, pid: i32) {
+    let Some(w) = window_of(app) else { return };
+    let Some(r) = as_rect(&w.get("AXPosition"), &w.get("AXSize")) else { return };
+    let hidden = || [(0.5, 0.5), (0.3, 0.7), (0.7, 0.3)].iter().filter(|(x, y)| blocker(r.origin.x + r.size.width * x, r.origin.y + r.size.height * y, pid).is_some()).count() >= 2;
+    if hidden() {
+        app.set_flag("AXFrontmost", true);
+        w.perform("AXRaise");
+        let until = Instant::now() + Duration::from_millis(1500);
+        while hidden() && Instant::now() < until {
+            sleep(Duration::from_millis(100));
+        }
+        sleep(Duration::from_millis(300));
+    }
+}
+
 /// Whether this window, or a sheet on it, is macOS's own file dialog.
 fn panel_of(window: &Node) -> Option<berkelium_core::Panel> {
     let kind = |n: &Node| match n.text("AXIdentifier").as_str() {
@@ -1066,6 +1098,11 @@ pub(crate) fn blocker(x: f64, y: f64, pid: i32) -> Option<String> {
         // The system keeps see-through windows over the whole screen.
         if !inside || ["Window Server", "Dock"].contains(&owner.as_str()) || number(unsafe { kCGWindowAlpha }).unwrap_or(1.) <= 0.05 {
             continue;
+        }
+        // So does Notification Center while it shows something. macOS knows
+        // whether it is really in the way at this point.
+        if r.size.width > 1000. && r.size.height > 600. && number(unsafe { kCGWindowLayer }).unwrap_or(0.) > 0. && Node::owner_at(x, y) == Some(pid) {
+            return None;
         }
         return (number(unsafe { kCGWindowOwnerPID }) != Some(pid as f64)).then(|| if owner.is_empty() { "Another window".into() } else { owner });
     }

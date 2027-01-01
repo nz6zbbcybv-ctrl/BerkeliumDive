@@ -65,7 +65,12 @@ pub fn leaves_out(screen: &Screen, seen: &[Sight]) -> bool {
     let told = told.join("|");
     let words: Vec<String> = seen.iter().map(|s| plain(&s.text)).filter(|t| t.len() > 2 && t.chars().any(char::is_alphabetic)).collect();
     let missing = words.iter().filter(|w| !told.contains(w.as_str())).count();
-    missing >= 8 && missing * 3 > words.len()
+    missing >= 5 && missing * 5 > words.len()
+}
+/// Nearly every word in the picture is also in what the app says, and there
+/// were enough of them to tell.
+pub fn speaks_fully(screen: &Screen, seen: &[Sight]) -> bool {
+    seen.len() >= 15 && !leaves_out(screen, seen)
 }
 
 /// The words in the window, and the picture itself.

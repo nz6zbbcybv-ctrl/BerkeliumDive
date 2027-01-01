@@ -6,7 +6,7 @@
 |---|---|---|
 | `berkelium-app` | The window, microphone, speech recognition and voice | Blocked by macOS |
 | `berkelium` | Reads apps, checks rules, acts, keeps the log | Blocked by macOS |
-| `berkelium-eyes` | Off unless you turn it on. Reads the words in a picture of one window, then ends | Blocked by macOS |
+| `berkelium-eyes` | Off unless you turn it on. Takes a picture of one window, reads its words, then ends | Blocked by macOS |
 | `berkelium-brain` | Runs the model | Blocked by macOS |
 | `berkelium-voice` | Off unless you turn it on. Sends the words to be spoken to Fish Audio and plays the sound | **Allowed**, secure web connections only |
 
@@ -21,7 +21,8 @@ The lock ([crates/lock](crates/lock/src/lib.rs)) is a macOS sandbox profile that
 - **The screen changing.** Right before each click, the control's role and name are checked again. If they changed, nothing happens.
 - **Losing your work.** Replacing most of a document asks first, however short it is. So does renaming or moving a file your request didn't point to, and opening one from Finder. A move counts as done only once the file is seen in its new folder.
 - **Acting too soon.** Berkelium Dive thinks about a request while you are still typing or saying it, but does nothing until you send it. That early thought is not logged.
-- **Seeing too much.** Pictures are off until you turn them on. Then one is taken only of the window being worked in, only when its app names almost nothing, and never in password apps or a window with a password field. It is kept in memory, not saved or logged, and gone in a moment. Words read from it are treated as unknown buttons, so clicking one asks first.
+- **Seeing too much.** Pictures are off until you turn them on. Then one is taken only of the window being worked in, only when its app names almost nothing, and never in password apps or a window with a password field. It is kept in memory, not saved or logged, and gone in a moment. Before pressing something found in a picture, the model looks again at only that spot, without being told what to expect, and the rules judge that answer too. If another app's window is in front of the spot, nothing is pressed.
+- **Giving things away.** In every mode, including Full access, it asks before answering yes to a window that asks for access, and before choosing a whole disk or home folder in an Open window.
 - **Approving by accident.** "Approve" ignores input for half a second after a question appears, and Return never triggers it.
 
 ## What we don't defend against

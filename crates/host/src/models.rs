@@ -29,6 +29,8 @@ pub fn find() -> Vec<Model> {
             return;
         }
         if let Some(rank) = family(&path).and_then(|f| FAMILIES.iter().position(|x| *x == f)) {
+            // One that can also see comes first, if it is large enough to rely on.
+            let rank = if gigabytes > 10. && vision_for(&path).is_some() { 0 } else { rank + 1 };
             found.push((rank, Model { name, path, gigabytes }));
         }
     };

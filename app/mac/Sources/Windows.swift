@@ -66,7 +66,7 @@ struct Settings: View {
             Section {
                 Toggle(isOn: $engine.speaks) { Text("Say it when done"); Text(engine.fishy ? "Spoken by Fish Audio." : "Spoken on this Mac by \(engine.speaker.name).") }
                 if engine.speaks { fish }
-                Toggle(isOn: $engine.eyes) { Text("Read apps with unnamed buttons"); Text(engine.eyes && !engine.eyesAllowed ? "Allow Screen Recording in System Settings, then reopen Berkelium Dive." : "Reads the words in a picture of the app’s window. The picture never leaves memory.") }
+                Toggle(isOn: $engine.eyes) { Text("See apps that draw their own buttons"); Text(engine.eyes && !engine.eyesAllowed ? "Allow Screen Recording in System Settings, then reopen Berkelium Dive." : "Looks at the window it is working in, and moves the pointer there to click. The picture stays in memory on this Mac. Needs a model that can see, such as Gemma 4 26B.") }
                 Picker("Pointer speed", selection: $engine.pace) {
                     Text("Easy to follow").tag(300)
                     Text("Fast").tag(120)

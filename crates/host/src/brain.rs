@@ -113,7 +113,7 @@ impl Brain {
             .args(crate::models::vision_for(&self.model))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(if std::env::var_os("SHOW").is_some() { Stdio::inherit() } else { Stdio::null() })
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("The model could not start: {e}"))?;
         let input = child.stdin.take().expect("piped");

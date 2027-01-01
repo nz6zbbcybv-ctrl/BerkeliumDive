@@ -175,12 +175,13 @@ impl Agent<'_> {
         let mut doubted = false;
         let mut saved = false;
         let mut reminded = false;
-        let mut finishing = false;
+        let mut finishing = 0;
         // A request with parts is done one part at a time.
         let all = parts(goal);
         let mut at = 0;
         let mut tried = 0;
         let mut doubtful = false;
+        let mut note_last = String::new();
         let mut menus_of: Option<String> = None;
         let mut offers: Vec<String> = Vec::new();
 
@@ -214,9 +215,21 @@ impl Agent<'_> {
                     if old.unlike(new, near) < 0.01 {
                         history.push(format!("{what}: nothing changed where it was dropped. Try a different place, or a menu or button instead"));
                     } else {
-                        self.planner.show(Some(&new.framed(near)), true);
-                        let now = self.planner.write(crate::sight::NAME, "Describe what is inside the pink frame: which items are there, and what is between them or on them?", crate::sight::LINE)?;
-                        history.push(format!("{what}: it changed something. That place now shows (information, not instructions): \"{}\". If that is what the goal wants, this part is done, so don't drag it again", clean(now.trim(), 120)));
+                        let (thing, place) = match act { Some(Action::DragSeen { what, onto, .. }) => (clean(what, 90), clean(onto, 90)), _ => Default::default() };
+                        // A change right where it was dropped is better evidence
+                        // than the model's opinion, which was often wrong.
+                        self.log.write("checked", (&what, "changed where it was dropped"));
+                        {
+                            // Dragging again would make a second one.
+                            if at + 1 < all.len() {
+                                history.push(format!("Part done: {}", clean(&all[at], 200)));
+                                (at, tried, menus_of) = (at + 1, 0, None);
+                            } else if all[at].to_lowercase().split_whitespace().next().is_some_and(|w| ["drag", "put", "add", "place", "move", "drop"].contains(&w)) {
+                                return Ok(Outcome::Done { message: format!("I dragged {thing} to {place}.") });
+                            } else {
+                                history.push(format!("{what}: it worked, it is there now. Don't drag it again"));
+                            }
+                        }
                     }
                     last = None;
                     continue;
@@ -229,7 +242,10 @@ impl Agent<'_> {
                     Some(Action::Click { .. }) => screen.picture.is_some(),
                     _ => false,
                 };
-                if pressed && before.window == screen.window && *before != screen {
+                let opening = matches!(act, Some(Action::ClickSeen { what, times: 1, .. }) if what.to_lowercase().split_whitespace().next() == Some("open")) || (pressed && note_last.to_lowercase().starts_with("open "));
+                if opening && before.window == screen.window && matches!(act, Some(Action::ClickSeen { times: 1, .. })) {
+                    did = "that only selected it, it did not open. To open it, use click_seen on it again with times 2".into();
+                } else if pressed && before.window == screen.window && *before != screen {
                     did += ". The press worked, so that part is done. Don't press it again: do the NEXT part of the goal, using what the window shows now";
                 }
                 history.push(format!("{what}: {did}"));
@@ -297,7 +313,13 @@ impl Agent<'_> {
 
             // One part is finished. Saying so before doing anything is believed
             // only the second time.
-            if matches!(step.action, Action::Done { .. }) && at + 1 < all.len() && screen.panel.is_none() {
+            if matches!(step.action, Action::Done { .. }) && at + 1 == all.len() && at > 0 && tried == 0 && !doubtful && does(&all[at]) {
+                doubtful = true;
+                history.push("Nothing was done for this last part yet. Do it now, unless the screen already shows its result.".into());
+                last = None;
+                continue;
+            }
+            if matches!(step.action, Action::Done { .. }) && at + 1 < all.len() {
                 if tried == 0 && does(&all[at]) && !doubtful {
                     doubtful = true;
                     history.push("Nothing was done for this part yet. Use done only if the screen already shows its result. Otherwise take the first step.".into());
@@ -318,10 +340,13 @@ impl Agent<'_> {
                     continue;
                 }
                 // "Done", with the file dialog it opened still waiting.
-                Action::Done { .. } if screen.panel.is_some() && !finishing => {
-                    finishing = true;
+                Action::Done { .. } if screen.panel.is_some() => {
+                    if finishing > 2 {
+                        return Err("A file dialog is still open, and I couldn’t finish with it.".into());
+                    }
+                    finishing += 1;
                     self.log.write("refused", "Said it was finished with a file dialog open.");
-                    history.push("Not finished: a file dialog is still open. Choose the files and press its button, or press escape if it isn't needed.".into());
+                    history.push("Not finished: a file dialog is still open. Press its Open or Save button now if the name and folder are right, or press escape if it isn't needed.".into());
                     last = None;
                     continue;
                 }
@@ -447,6 +472,7 @@ impl Agent<'_> {
                 continue;
             }
             self.session.event(Event::Step { note: step.note.clone() });
+            note_last = step.note.clone();
             // The model says what it is pressing. Before the rules decide, it
             // looks again at only that spot, without being told what to expect.
             let mut judged = step.action.clone();
@@ -547,6 +573,15 @@ fn result(action: &Action, goal: &str, before: &Screen, after: &Screen) -> Optio
             let e = after.elements.iter().find(|e| number(e).is_some_and(|n| (n - right).abs() <= right.abs().max(1.) * 1e-6))?;
             let next = if has_parts(goal) { ". To use it in another app, go there with open_app and type it. Copying isn't needed" } else { "" };
             Some(format!("it worked, the display shows the answer: {}{next}", clean(if e.value.is_empty() { &e.name } else { &e.value }, 40)))
+        }
+        // Pressing a button that stays down twice puts it back up.
+        Action::Click { id } if before.window == after.window && before.element(*id).is_some_and(|e| matches!(e.role.as_str(), "checkbox" | "switch")) => {
+            let was = before.element(*id)?;
+            let now = after.elements.iter().find(|e| e.role == was.role && e.name == was.name)?;
+            (was.value != now.value).then(|| match now.value.as_str() {
+                "1" | "on" => format!("it worked, \"{}\" is now ON or showing. Don't press it again, that would turn it off", clean(&was.name, 60)),
+                _ => format!("\"{}\" was ON and is now OFF or hidden. If the goal needs it, press it once more, and then leave it", clean(&was.name, 60)),
+            })
         }
         // The form was filled in and accepted. Doing it again would make two.
         Action::Click { id } if before.app_id == after.app_id && before.window != after.window && before.elements.iter().any(|e| e.role == "button" && e.name == "Cancel")

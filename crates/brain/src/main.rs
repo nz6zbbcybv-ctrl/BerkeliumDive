@@ -72,7 +72,7 @@ impl Picture {
         if old.len() != w * h * 3 || w < 2 || h < 2 {
             return Err("The picture is damaged.".into());
         }
-        let f = (std::env::var("BERKELIUM_AREA").ok().and_then(|v| v.parse().ok()).unwrap_or(2_500_000f32) / (w * h) as f32).sqrt().min(2.);
+        let f = (2_500_000. / (w * h) as f32).sqrt().min(2.);
         if f < 1.1 {
             return Ok((self.w, self.h, old));
         }
@@ -250,9 +250,7 @@ fn main() -> Res<()> {
                         return Err("The screen has too much on it to fit in the model's memory.".into());
                     }
                     check()?;
-                    let t = Instant::now();
                     at = parts.eval_chunks(eyes, &mut ctx, at, 0, batch_size as i32, true)?;
-                    eprintln!("picture {} tokens {} ms", parts.total_tokens(), t.elapsed().as_millis());
                     looked = print.map(|p| (p, at));
                 }
                 let rest = model.vocab().tokenize(rest.as_bytes(), false, true);

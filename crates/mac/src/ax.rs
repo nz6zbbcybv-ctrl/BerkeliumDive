@@ -13,6 +13,7 @@ type AXRef = *const c_void;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> AXRef;
+    fn AXUIElementCopyElementAtPosition(app: AXRef, x: f32, y: f32, out: *mut AXRef) -> i32;
     fn AXUIElementCreateSystemWide() -> AXRef;
     fn AXUIElementGetTypeID() -> usize;
     fn AXUIElementGetPid(e: AXRef, pid: *mut i32) -> i32;
@@ -64,6 +65,15 @@ impl Node {
         let system = unsafe { Node::owned(AXUIElementCreateSystemWide()) };
         unsafe { AXUIElementSetMessagingTimeout(system.raw(), 1.0) };
         system.node("AXFocusedApplication")?.pid()
+    }
+
+    /// The app that owns whatever is at this place on screen.
+    pub fn owner_at(x: f64, y: f64) -> Option<i32> {
+        let system = unsafe { Node::owned(AXUIElementCreateSystemWide()) };
+        unsafe { AXUIElementSetMessagingTimeout(system.raw(), 1.0) };
+        let mut out = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyElementAtPosition(system.raw(), x as f32, y as f32, &mut out) };
+        (rc == 0 && !out.is_null()).then(|| unsafe { Node::owned(out) }).and_then(|n| n.pid())
     }
 
     pub fn pid(&self) -> Option<i32> {

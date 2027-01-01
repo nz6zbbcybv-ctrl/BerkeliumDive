@@ -22,8 +22,8 @@ It tries to get online from inside the lock four different ways and shows you th
 | Usage limits | None | [About 5 hours a week](https://pcworld.com/article/3313128/chatgpts-new-skydive-voice-controls-chew-through-a-weeks-usage-in-hours.html) on the $100 plan |
 | Model | Yours to choose | OpenAI's |
 | Source code | Public | Closed |
-| Harder, unfamiliar tasks | **Weaker** | **Stronger** |
-| Apps that draw their own controls | **Weaker.** Can click words it reads, if you turn that on | Can see them |
+| Harder, unfamiliar tasks | **Weaker**, but it can now work through requests with several parts | **Stronger** |
+| Apps that draw their own controls | Can see, click and drag in them, if you turn that on. About 5 seconds a step, and [not yet reliable](#seeing-apps) | Can see them |
 
 ## How much it may do
 
@@ -37,6 +37,21 @@ Pick a mode in the bar. It holds until you pick another.
 | **Full access** | Asks only about what can't be undone: sending, paying, deleting, installing, running commands, and buttons it can't read |
 
 No mode touches password fields or password apps.
+
+## Seeing apps
+
+Some apps, such as video editors, draw their own buttons and don't tell macOS what they are. Turn on **See apps that draw their own buttons** in Settings and Berkelium Dive looks at a picture of the window it is working in. It needs macOS 14, the Screen Recording permission and a model that can see. It uses your real pointer for these clicks, for a moment.
+
+Two files go in `~/Library/Application Support/Berkelium Dive/models`, both from [Google's Gemma 4 26B](https://huggingface.co/google/gemma-4-26B-A4B-it-qat-q4_0-gguf): `gemma-4-26B_q4_0-it.gguf` (14.4 GB) and `gemma-4-26B-it-mmproj.gguf` (1.2 GB).
+
+How well it works, measured on an M4 Max with 64 GB:
+
+| Test | Result |
+|---|---|
+| Finding icons with no names, in drawn test windows | 42 of 48, about 5 s each |
+| Editing a short film in DaVinci Resolve, seven requests in a row | Four full runs, with fixes in between: none right (the window was hidden), 2 of 7, 3 of 7, then 6 of 7 |
+
+Resolve is the only real app this has been tried in, and the fixes were made while testing in it, so expect less elsewhere. In the best run it put a title 33 seconds into the film and said it was at the start. **Check its work.**
 
 ## Fish Audio voice (optional)
 
@@ -95,7 +110,7 @@ It never touches password fields or password managers. Moving the mouse, clickin
 
 ## What it can't do
 
-- **Understand pictures.** Some apps, such as games and design canvases, don't name their controls. Turn on **Read apps with unnamed buttons** in settings and it can read and click the *words* in their window, using Apple's on-device text reader. It still can't recognise icons or photos. This is new and hasn't been proven on real apps. It needs macOS 14 and the Screen Recording permission.
+- **See reliably.** Without the setting above it can't use apps that don't name their controls. With it, it still misreads small icons and can drop things in the wrong place.
 - **Match a frontier model.** Long or unusual tasks will fail more often.
 - **Keep other apps offline.** The lock covers Berkelium Dive. If you ask it to use your browser, the browser is still online.
 - **Understand risky buttons in every language.** Its word lists are English. Buttons in other scripts always ask, which is safe but slow.
@@ -119,7 +134,7 @@ Measured on an M4 Max with 64 GB while other apps were running, version 0.1:
 
 Most misses end with Berkelium Dive stopping or asking. A few end with it saying it finished when it hadn't, so check anything that matters.
 
-Not tested yet: talking to it, other apps such as Mail, real websites, reading apps with unnamed buttons, and Macs other than the one above. Run `bench/run.py` to see how it does on yours. It uses throwaway files and waits until you are away.
+Not tested yet: talking to it, other apps such as Mail, real websites, apps that draw their own buttons other than DaVinci Resolve, and Macs other than the one above. Run `bench/run.py` to see how it does on yours. It uses throwaway files and waits until you are away.
 
 ## Memory
 

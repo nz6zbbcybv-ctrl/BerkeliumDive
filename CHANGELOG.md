@@ -14,3 +14,7 @@ First public version, for Macs with Apple silicon.
 - One mode picker: Chat, Plan, Auto and Full access.
 - Can speak with Fish Audio, using your own key. Off at first, and the only part that goes online.
 - Runs Gemma 4 models.
+- Can see, click and drag in apps that draw their own buttons, with a model that can see. Off at first.
+- Works through requests with several parts ("do this, then that") one at a time.
+- Uses Open and Save windows properly, and offers the model menu items that fit the request.
+- Always asks before granting access to anything, or opening a whole disk.

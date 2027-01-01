@@ -23,7 +23,7 @@ def say(**k): k["at"] = time.time(); log.write(json.dumps(k) + "\n"); log.flush(
 env = dict(os.environ, BERKELIUM_EYES="1", BERKELIUM_MODE=os.environ.get("BERKELIUM_MODE", "full"))
 for goal in sys.argv[2:]:
     sh("open", "-b", ID)
-    events('tell (first process whose bundle identifier is "%s") to perform action "AXRaise" of (first window whose name is "%s")' % (ID, MINE)); time.sleep(1)
+    events('tell (first process whose bundle identifier is "%s") to perform action "AXRaise" of window 1' % ID); time.sleep(1)
     for _ in range(40):
         if front() == ID: break
         time.sleep(.5)
