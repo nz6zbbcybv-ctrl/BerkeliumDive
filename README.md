@@ -1,6 +1,6 @@
 # Berkelium Dive
 
-**A private computer assistant that runs entirely on your Mac.** Say or type what you want done, and it clicks, types and chooses menus for you. The model, the speech and the voice all run on your Mac, and macOS itself cuts every part of Berkelium Dive off from the internet.
+**A private computer assistant that runs entirely on your Mac.** Say or type what you want done, and it clicks, types and chooses menus for you. The model, the speech and the voice all run on your Mac, and macOS itself cuts Berkelium Dive off from the internet. The one exception is an optional Fish Audio voice, which is off until you turn it on.
 
 ![Berkelium Dive partway through a task](docs/task.png)
 
@@ -24,6 +24,23 @@ It tries to get online from inside the lock four different ways and shows you th
 | Source code | Public | Closed |
 | Harder, unfamiliar tasks | **Weaker** | **Stronger** |
 | Apps that draw their own controls | **Weaker.** Can click words it reads, if you turn that on | Can see them |
+
+## How much it may do
+
+Pick a mode in the bar. It holds until you pick another.
+
+| Mode | What it does |
+|---|---|
+| **Chat** | Only talks. It can see the screen but touches nothing |
+| **Plan** | Shows the steps and waits for one yes, then works as in Auto |
+| **Auto** | Gets on with it and asks about anything unusual |
+| **Full access** | Asks only about what can't be undone: sending, paying, deleting, installing, running commands, and buttons it can't read |
+
+No mode touches password fields or password apps.
+
+## Fish Audio voice (optional)
+
+By default results are spoken by a voice on your Mac. In Settings you can use [Fish Audio](https://fish.audio) with your own API key instead. Then **the words it says are sent to Fish Audio's servers, and they can include words from your screen.** A separate small program does this. It gets only those words, and everything else stays locked offline. If Fish Audio fails, your Mac's voice takes over.
 
 ## Why it feels quick
 
@@ -68,11 +85,11 @@ Berkelium Dive finds models you already have from Ollama or LM Studio and reads 
 |---|---|---|
 | 48 GB or more | `ollama pull qwen3-coder:30b` | 19 GB |
 | 24 to 36 GB | `ollama pull qwen2.5:14b-instruct` (makes more mistakes) | 9 GB |
-| 16 GB | Smaller models load, but we haven't found one that is reliable enough to recommend | |
+| 16 GB | [Gemma 4 E2B](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf) (makes clearly more mistakes: 24 of 30 single decisions and 9 of 11 simulated tasks, where the 30B got all of them) | 3.3 GB |
 
 ## What it asks about
 
-Moving around, opening everyday apps and typing in ordinary fields just happen. Sending, deleting, buying, sharing, installing, changing system settings and anything in a terminal always need your yes. So does any button Berkelium Dive doesn't recognise. So does replacing most of a document, or renaming or moving a file you didn't point to. These rules are [ordinary code](crates/core/src/risk.rs), so a web page can't talk the model out of them.
+This is Auto mode. Moving around, opening everyday apps and typing in ordinary fields just happen. Sending, deleting, buying, sharing, installing, changing system settings and anything in a terminal always need your yes. So does any button Berkelium Dive doesn't recognise. So does replacing most of a document, or renaming or moving a file you didn't point to. These rules are [ordinary code](crates/core/src/risk.rs), so a web page can't talk the model out of them.
 
 It never touches password fields or password managers. Moving the mouse, clicking or pressing a key pauses it before its next step.
 

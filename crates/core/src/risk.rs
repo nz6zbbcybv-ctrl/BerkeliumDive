@@ -2,6 +2,7 @@
 //! screen, and nothing the model says, can talk its way past them.
 
 use crate::action::{parse_keys, sum, Action};
+use crate::mode::Mode;
 use crate::screen::{Element, Screen};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -379,9 +380,82 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
     }
 }
 
+/// The same rules, for the mode the person chose. Full access drops every
+/// question except those about what can't be undone. What is never allowed stays
+/// that way in every mode.
+pub fn assess_as(mode: Mode, action: &Action, screen: &Screen, goal: &str) -> Risk {
+    match assess(action, screen, goal) {
+        Risk::Ask { .. } if mode == Mode::Full && !lasting(action, screen) => Risk::Fine,
+        risk => risk,
+    }
+}
+
+/// It may send, pay, delete, run a command or start a program, or nobody can
+/// tell. Of the actions the rules ask about, these are still asked about.
+fn lasting(action: &Action, screen: &Screen) -> bool {
+    let app = screen.app_id.as_str();
+    // The list of risky words is English, so other labels can't be checked.
+    let unclear = |n: &str| !n.chars().any(char::is_alphanumeric) || n.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
+    let risky = |n: &str| unclear(n) || has(n, RISKY).is_some();
+    match action {
+        Action::OpenApp { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::Scroll { .. } => false,
+        _ if is(app, SHELLS) => true,
+        Action::Click { id } => screen.element(*id).is_none_or(|e| e.role == "words" || risky(&e.name)),
+        Action::SetText { text, .. } | Action::ReplaceText { new: text, .. } => text.contains('\n') && !is(app, QUIET),
+        Action::MoveFile { into, .. } => screen.element(*into).is_none_or(|e| matches!(file_name(e).to_lowercase().as_str(), "trash" | "bin")),
+        Action::ChooseMenu { path } => path.iter().any(|p| risky(p)) || (app == "com.apple.finder" && path.iter().any(|p| has(p, &["open"]).is_some())),
+        Action::PressKeys { keys } => {
+            let Some((mods, key)) = parse_keys(keys) else { return true };
+            let key = key.as_str();
+            let searching = screen.elements.iter().any(|e| e.focused && matches!(e.role.as_str(), "field") && has(&e.name, &["search", "find", "address"]).is_some());
+            !match mods[..] {
+                [] => key == "return" && searching,
+                ["cmd"] => (["b", "i", "u", "v", "x", "r", "w", "p", "s", ",", "[", "]"].contains(&key)) || key.starts_with(|c: char| c.is_ascii_digit()) || (key == "o" && app != "com.apple.finder"),
+                ["shift"] | ["ctrl"] => key == "tab",
+                _ => mods.len() == 2 && mods.contains(&"cmd") && mods.contains(&"shift") && key == "z",
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_access_asks_only_about_what_cannot_be_undone() {
+        let full = |a: Action, s: &Screen| assess_as(Mode::Full, &a, s, "Tidy up");
+        let press = |app: &str, name: &str| full(Action::Click { id: 1 }, &screen(app, "button", name));
+        let keys = |app: &str, k: &str| full(Action::PressKeys { keys: k.into() }, &screen(app, "text area", "Message"));
+        let web = "com.apple.Safari";
+        for name in ["Send", "Delete", "Pay now", "Move to Trash", "Publish", "Löschen", "送信", "", "Install", "Don't Save"] {
+            assert!(matches!(press(web, name), Risk::Ask { .. }), "{name}");
+        }
+        for name in ["Wibble", "Chapter 4", "Dark mode"] {
+            assert_eq!(press(web, name), Risk::Fine, "{name}");
+        }
+        for k in ["return", "cmd+return", "cmd+shift+d", "delete", "cmd+delete", "cmd+q", "space"] {
+            assert!(matches!(keys("com.apple.mail", k), Risk::Ask { .. }), "{k}");
+        }
+        for k in ["cmd+b", "cmd+v", "cmd+s", "cmd+w"] {
+            assert_eq!(keys("com.apple.mail", k), Risk::Fine, "{k}");
+        }
+        let text = |app: &str, t: &str| full(Action::SetText { id: 1, text: t.into() }, &screen(app, "text area", "Message"));
+        assert!(matches!(text("com.apple.MobileSMS", "hi\nthere"), Risk::Ask { .. }));
+        assert!(matches!(text("com.apple.Terminal", "ls"), Risk::Ask { .. }));
+        assert!(matches!(full(Action::ChooseMenu { path: vec!["File".into(), "Move to Trash".into()] }, &screen("com.apple.finder", "row", "a")), Risk::Ask { .. }));
+        assert_eq!(full(Action::OpenApp { app: "Spotify".into() }, &Screen::default()), Risk::Fine);
+        // In every mode.
+        assert!(matches!(press("com.apple.Passwords", "Wibble"), Risk::Never(_)));
+    }
+
+    #[test]
+    fn other_modes_keep_every_question() {
+        let s = screen("com.apple.Safari", "button", "Wibble");
+        for m in [Mode::Auto, Mode::Plan] {
+            assert_eq!(assess_as(m, &Action::Click { id: 1 }, &s, "Tidy up"), assess(&Action::Click { id: 1 }, &s, "Tidy up"));
+        }
+    }
 
     fn screen(app_id: &str, role: &str, name: &str) -> Screen {
         Screen {

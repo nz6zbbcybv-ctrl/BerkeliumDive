@@ -5,11 +5,13 @@ pub mod action;
 pub mod agent;
 pub mod invented;
 pub mod log;
+pub mod mode;
 pub mod prompt;
 pub mod risk;
 pub mod screen;
 
 pub use action::Action;
 pub use agent::{made_up, Agent, Answer, Desktop, Event, Outcome, Planner, Question, Session};
+pub use mode::Mode;
 pub use risk::Risk;
 pub use screen::{Element, Screen};

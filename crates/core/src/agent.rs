@@ -2,9 +2,10 @@
 
 use crate::action::{answer, sum, Action, Step};
 use crate::log::Log;
+use crate::mode::{self, Mode};
 use crate::prompt;
 use crate::invented::invented;
-use crate::risk::{described, strays, assess, file_name, Risk};
+use crate::risk::{described, strays, assess_as, file_name, Risk};
 use crate::screen::{changes, clean, is_question, lines, Screen};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -29,6 +30,10 @@ pub trait Desktop {
 pub trait Planner {
     /// `not` is a kind of action the answer may not use.
     fn plan(&mut self, system: &str, user: &str, not: Option<&Action>) -> Result<String, String>;
+    /// Writes ordinary text instead of choosing an action.
+    fn write(&mut self, _system: &str, _user: &str, _grammar: &str) -> Result<String, String> {
+        Err("This model can only choose actions.".into())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -46,6 +51,8 @@ pub enum Event {
 pub enum Question {
     /// Yes or no to one exact action.
     Approve { why: String },
+    /// Yes or no to the whole list, before anything is done.
+    Plan { steps: Vec<String> },
     /// The model needs a detail.
     Detail { question: String },
     /// The person moved the mouse. Carry on?
@@ -80,6 +87,9 @@ pub struct Agent<'a> {
     pub session: &'a mut dyn Session,
     pub log: &'a mut Log,
     pub max_steps: usize,
+    pub mode: Mode,
+    /// What was said earlier in Chat mode.
+    pub past: &'a mut Vec<(String, String)>,
 }
 
 impl Agent<'_> {
@@ -88,14 +98,56 @@ impl Agent<'_> {
         self.desktop.resume();
         let outcome = match prompt::small_talk(goal) {
             Some(reply) => Outcome::Done { message: reply.into() },
-            None => self.work(goal).unwrap_or_else(|why| if self.session.stopped() { Outcome::Stopped } else { Outcome::Stuck { why } }),
+            None => self.begin(goal).unwrap_or_else(|why| if self.session.stopped() { Outcome::Stopped } else { Outcome::Stuck { why } }),
         };
         self.log.write("outcome", &outcome);
         outcome
     }
 
-    fn work(&mut self, goal: &str) -> Result<Outcome, String> {
+    fn begin(&mut self, goal: &str) -> Result<Outcome, String> {
+        match self.mode {
+            Mode::Chat => {
+                // Talking still works where the screen can't be read.
+                let screen = self.desktop.look().ok();
+                let said = self.planner.write(mode::CHAT, &mode::chat(goal, self.past, screen.as_ref()), mode::TEXT)?.trim().to_string();
+                if self.session.stopped() {
+                    return Ok(Outcome::Stopped);
+                }
+                self.past.push((goal.into(), said.clone()));
+                if self.past.len() > 6 {
+                    self.past.remove(0);
+                }
+                Ok(Outcome::Done { message: said })
+            }
+            Mode::Plan => {
+                let screen = self.desktop.look()?;
+                let steps = mode::steps(&self.planner.write(mode::PLAN, &mode::plan(goal, &screen), mode::LIST)?);
+                if steps.is_empty() {
+                    return Err("I couldn’t work out a plan for that.".into());
+                }
+                if self.session.stopped() {
+                    return Ok(Outcome::Stopped);
+                }
+                let yes = self.session.ask(Question::Plan { steps: steps.clone() }) == Answer::Yes;
+                self.log.write(if yes { "approved" } else { "declined" }, ("Plan", &steps));
+                if !yes {
+                    return Ok(Outcome::Stopped);
+                }
+                self.desktop.resume();
+                self.work(goal, &steps)
+            }
+            Mode::Auto | Mode::Full => self.work(goal, &[]),
+        }
+    }
+
+    fn work(&mut self, goal: &str, plan: &[String]) -> Result<Outcome, String> {
         let mut history: Vec<String> = Vec::new();
+        // The plan guides the model. It never counts as the person's own words
+        // when the rules decide what needs a yes.
+        if !plan.is_empty() {
+            history.push(format!("Nothing is done yet. The person agreed to this plan: {}", plan.join("; ")));
+        }
+        let start = history.len();
         let mut allowed: HashSet<String> = HashSet::new();
         let mut last: Option<(Action, Screen)> = None;
         let mut asked = false;
@@ -118,7 +170,7 @@ impl Agent<'_> {
         if let Some(app) = open_only(goal) {
             // No need to think about this one, or to load a model for it.
             let action = Action::OpenApp { app: app.clone() };
-            if assess(&action, &Screen::default(), goal) == Risk::Fine {
+            if assess_as(self.mode, &action, &Screen::default(), goal) == Risk::Fine {
                 self.session.event(Event::Step { note: format!("Open {app}") });
                 let result = self.desktop.act(&action, &Screen::default());
                 self.log.write("did", (format!("Opened {app}"), &result));
@@ -180,14 +232,14 @@ impl Agent<'_> {
                     continue;
                 }
                 // Asked to do something, and "finished" before the first step.
-                Action::Done { .. } if !checked && history.is_empty() && does(goal) => {
+                Action::Done { .. } if !checked && history.len() == start && does(goal) => {
                     checked = true;
                     history.push("You have not done anything yet. Use done now only if the screen above already shows the finished result. Otherwise take the first step.".into());
                     last = None;
                     continue;
                 }
                 // Small models stop after the first half of a longer request.
-                Action::Done { .. } if !checked && !history.is_empty() && has_parts(goal) => {
+                Action::Done { .. } if !checked && history.len() > start && has_parts(goal) => {
                     checked = true;
                     history.push("Before finishing, check each part of the goal against the steps above. If a part has no step that did it, do it now. If every part is done, use done again.".into());
                     last = None;
@@ -205,7 +257,7 @@ impl Agent<'_> {
                 }
                 Action::Done { message } => return Ok(Outcome::Done { message: message.clone() }),
                 // Small models ask what the screen already tells them.
-                Action::AskUser { .. } if !asked && history.is_empty() => {
+                Action::AskUser { .. } if !asked && history.len() == start => {
                     asked = true;
                     permitted = 1;
                     history.push("You were about to ask the person something before trying anything. \"The open window\" and \"here\" mean the screen above. If the goal and the screen say enough, take the next step. Ask only for a detail that neither gives, such as an address.".into());
@@ -301,11 +353,11 @@ impl Agent<'_> {
                 continue;
             }
             self.session.event(Event::Step { note: step.note.clone() });
-            let mut risk = assess(&step.action, &screen, goal);
+            let mut risk = assess_as(self.mode, &step.action, &screen, goal);
             if let Action::ChooseMenu { path } = &step.action {
                 // A confused model can make the same folder twenty times.
                 let times = menus.iter().filter(|m| *m == path).count();
-                if times >= 2 && risk == Risk::Fine {
+                if times >= 2 && risk == Risk::Fine && self.mode != Mode::Full {
                     risk = Risk::Ask { why: format!("I’ve already chosen “{}” {times} times. Do it again?", path.join(" > ")), once_per_task: false };
                 }
                 menus.push(path.clone());
@@ -701,7 +753,7 @@ mod tests {
 
     fn run(d: &mut Fake, p: &mut Person, steps: &[&'static str]) -> (Outcome, Vec<String>) {
         let mut s = Script(steps.iter().copied().collect(), vec![]);
-        let o = Agent { desktop: d, planner: &mut s, session: p, log: &mut Log::off(), max_steps: 10 }.run("Mail dana@example.com");
+        let o = Agent { desktop: d, planner: &mut s, session: p, log: &mut Log::off(), max_steps: 10, mode: Mode::Auto, past: &mut vec![] }.run("Mail dana@example.com");
         (o, s.1)
     }
 
@@ -758,7 +810,7 @@ mod tests {
         let mut d = Grabbed(mail());
         let mut p = Person::default();
         let mut s = Script([TYPE].into(), vec![]);
-        let o = Agent { desktop: &mut d, planner: &mut s, session: &mut p, log: &mut Log::off(), max_steps: 10 }.run("Mail dana@example.com");
+        let o = Agent { desktop: &mut d, planner: &mut s, session: &mut p, log: &mut Log::off(), max_steps: 10, mode: Mode::Auto, past: &mut vec![] }.run("Mail dana@example.com");
         assert_eq!(o, Outcome::Stopped);
         assert_eq!(p.asked, [Question::Resume]);
         assert!(d.0.did.is_empty());
@@ -798,7 +850,7 @@ mod tests {
 
     fn run_goal(goal: &str, d: &mut Fake, steps: &[&'static str]) -> (Outcome, Vec<Question>) {
         let (mut s, mut p) = (Script(steps.iter().copied().collect(), vec![]), Person::default());
-        let o = Agent { desktop: d, planner: &mut s, session: &mut p, log: &mut Log::off(), max_steps: 10 }.run(goal);
+        let o = Agent { desktop: d, planner: &mut s, session: &mut p, log: &mut Log::off(), max_steps: 10, mode: Mode::Auto, past: &mut vec![] }.run(goal);
         (o, p.asked)
     }
 
@@ -986,7 +1038,7 @@ mod tests {
             let mut d = Growing(mail());
             (d.0.changes, d.0.screen.app_id) = (false, "com.apple.finder".into());
             let mut s = Script(steps.into(), vec![]);
-            let o = Agent { desktop: &mut d, planner: &mut s, session: &mut Person::default(), log: &mut Log::off(), max_steps: 10 }.run("Make a folder");
+            let o = Agent { desktop: &mut d, planner: &mut s, session: &mut Person::default(), log: &mut Log::off(), max_steps: 10, mode: Mode::Auto, past: &mut vec![] }.run("Make a folder");
             assert!(matches!(o, Outcome::Done { .. }), "{o:?}");
             assert_eq!(d.0.did.len(), made);
         }
@@ -1011,7 +1063,7 @@ mod tests {
     fn a_greeting_is_answered_without_the_model() {
         for hi in ["hi", "Hello!", "  hey "] {
             let mut s = Script([].into(), vec![]);
-            let o = Agent { desktop: &mut mail(), planner: &mut s, session: &mut Person::default(), log: &mut Log::off(), max_steps: 10 }.run(hi);
+            let o = Agent { desktop: &mut mail(), planner: &mut s, session: &mut Person::default(), log: &mut Log::off(), max_steps: 10, mode: Mode::Auto, past: &mut vec![] }.run(hi);
             assert!(matches!(o, Outcome::Done { message } if message.starts_with("Hi!")));
             assert!(s.1.is_empty());
         }
@@ -1022,5 +1074,52 @@ mod tests {
     fn a_cancelled_thought_counts_as_stopped() {
         let (mut d, mut p) = (mail(), Person { stop_after_thinking: true, ..Default::default() });
         assert_eq!(run(&mut d, &mut p, &[]).0, Outcome::Stopped); // The planner fails.
+    }
+
+    /// Chooses from a script, and writes one fixed text.
+    struct Writer(Script, &'static str);
+    impl Planner for Writer {
+        fn plan(&mut self, s: &str, u: &str, n: Option<&Action>) -> Result<String, String> {
+            self.0.plan(s, u, n)
+        }
+        fn write(&mut self, _: &str, user: &str, _: &str) -> Result<String, String> {
+            self.0 .1.push(user.into());
+            Ok(self.1.into())
+        }
+    }
+    fn run_as(mode: Mode, written: &'static str, answers: &[Answer], steps: &[&'static str], past: &mut Vec<(String, String)>) -> (Outcome, Vec<Action>, Vec<Question>, Vec<String>) {
+        let (mut d, mut p) = (mail(), Person { answers: answers.iter().cloned().collect(), ..Default::default() });
+        let mut w = Writer(Script(steps.iter().copied().collect(), vec![]), written);
+        let o = Agent { desktop: &mut d, planner: &mut w, session: &mut p, log: &mut Log::off(), max_steps: 10, mode, past }.run("Press the odd button");
+        (o, d.did, p.asked, w.0 .1)
+    }
+    const ODD: &[&str] = &[r#"{"note":"Press it","do":"click","id":3}"#, r#"{"note":"Finished","do":"done","message":"Pressed."}"#, r#"{"note":"Finished","do":"done","message":"Pressed."}"#];
+
+    #[test]
+    fn chat_never_touches_anything_and_remembers() {
+        let mut past = vec![];
+        let (o, did, asked, _) = run_as(Mode::Chat, "Hello there.", &[], ODD, &mut past);
+        assert_eq!((o, did.len(), asked.len()), (Outcome::Done { message: "Hello there.".into() }, 0, 0));
+        let (_, _, _, told) = run_as(Mode::Chat, "Again.", &[], ODD, &mut past);
+        assert!(told[0].contains("You said: Hello there."));
+    }
+
+    #[test]
+    fn a_plan_waits_for_its_yes_and_still_asks_about_the_rest() {
+        let (o, did, asked, _) = run_as(Mode::Plan, "- Press Wibble", &[Answer::No], ODD, &mut vec![]);
+        assert_eq!((o, did.len()), (Outcome::Stopped, 0));
+        assert_eq!(asked, [Question::Plan { steps: vec!["Press Wibble".into()] }]);
+        // The plan names the button, but the person didn't.
+        let (_, did, asked, told) = run_as(Mode::Plan, "- Press Wibble", &[Answer::Yes, Answer::Yes], ODD, &mut vec![]);
+        assert_eq!((did.len(), asked.len()), (1, 2));
+        assert!(told[1].contains("agreed to this plan: Press Wibble"));
+    }
+
+    #[test]
+    fn full_access_presses_an_unfamiliar_button_but_not_send() {
+        let (_, did, asked, _) = run_as(Mode::Full, "", &[], ODD, &mut vec![]);
+        assert_eq!((did.len(), asked.len()), (1, 0));
+        let (_, did, asked, _) = run_as(Mode::Full, "", &[], &[r#"{"note":"Send","do":"click","id":1}"#], &mut vec![]);
+        assert_eq!((did.len(), asked.len()), (0, 1));
     }
 }

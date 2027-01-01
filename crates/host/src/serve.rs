@@ -4,7 +4,7 @@
 
 use crate::{brain::{Brain, Wire}, models};
 use berkelium_core::log::{folder, Log};
-use berkelium_core::{agent::open_only, prompt, Agent, Answer, Desktop, Event, Outcome, Question, Session};
+use berkelium_core::{agent::open_only, prompt, Agent, Answer, Desktop, Event, Mode, Outcome, Question, Session};
 use berkelium_mac::MacDesktop;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,7 +21,11 @@ const IDLE_MINUTES: u64 = 3;
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Command {
     Status,
-    Start { goal: String },
+    Start {
+        goal: String,
+        #[serde(default)]
+        mode: Mode,
+    },
     Answer { yes: bool, text: Option<String> },
     Stop,
     Warm,
@@ -42,7 +46,7 @@ enum Command {
 }
 
 enum Work {
-    Goal(String),
+    Goal(String, Mode),
     Warm,
     Hint(String, u64),
     Model(PathBuf),
@@ -114,7 +118,7 @@ pub fn serve() {
                     "memory": models::memory_gb().round(),
                 }));
             }
-            Command::Start { goal } => {
+            Command::Start { goal, mode } => {
                 if !shared.busy.swap(true, Ordering::SeqCst) {
                     shared.stop.store(false, Ordering::SeqCst);
                     // If this very request is being thought about, let that finish.
@@ -122,7 +126,7 @@ pub fn serve() {
                         shared.drop_hint();
                     }
                     shared.wire.lock().unwrap().clear();
-                    let _ = work.send(Work::Goal(goal));
+                    let _ = work.send(Work::Goal(goal, mode));
                 }
             }
             Command::Answer { yes, text } => {
@@ -188,6 +192,7 @@ pub fn serve() {
 /// One thread owns the desktop and the model, so only one task can ever run.
 fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
     let mut brain: Option<Brain> = None;
+    let mut past = Vec::new();
     loop {
         match inbox.recv_timeout(Duration::from_secs(20)) {
             Err(RecvTimeoutError::Disconnected) => return,
@@ -223,7 +228,7 @@ fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
                 }
                 shared.hinted.lock().unwrap().clear();
             }
-            Ok(Work::Goal(goal)) => {
+            Ok(Work::Goal(goal, mode)) => {
                 let outcome = match &mut brain {
                     None => Outcome::Stuck { why: "There is no model to think with yet.".into() },
                     Some(brain) => {
@@ -238,6 +243,8 @@ fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
                             session: &mut Window { shared: &shared },
                             log: &mut log,
                             max_steps: 30,
+                            mode,
+                            past: &mut past,
                         }
                         .run(&goal)
                     }

@@ -11,3 +11,6 @@ First public version, for Macs with Apple silicon.
 - Reads very crowded windows about 40% faster by listing fewer unrelated items.
 - Can read the words in apps that don't name their controls. Off at first.
 - Says the result aloud. Can be turned off.
+- One mode picker: Chat, Plan, Auto and Full access.
+- Can speak with Fish Audio, using your own key. Off at first, and the only part that goes online.
+- Runs Gemma 4 models.

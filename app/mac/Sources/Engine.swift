@@ -9,12 +9,28 @@ import SwiftUI
 final class Engine: ObservableObject {
     struct Step: Identifiable { let id: Int; let note: String; var failed = false }
     struct Model: Decodable, Identifiable, Hashable { let name: String; let path: String; let gigabytes: Double; var id: String { path } }
-    struct Question: Equatable { enum Kind: String { case approve, detail, resume }; let kind: Kind; let text: String }
+    struct Question: Equatable { enum Kind: String { case approve, plan, detail, resume }; let kind: Kind; let text: String }
     enum Mode { case idle, listening, working }
+    /// How much it may do by itself. The worker keeps to it, not this window.
+    enum Access: String, CaseIterable, Identifiable {
+        case chat, plan, auto, full
+        var id: String { rawValue }
+        var name: String { ["chat": "Chat", "plan": "Plan", "auto": "Auto", "full": "Full access"][rawValue]! }
+        var note: String {
+            switch self {
+            case .chat: return "Only talks. Touches nothing."
+            case .plan: return "Shows the steps and waits for your yes."
+            case .auto: return "Gets on with it. Asks about anything unusual."
+            case .full: return "Asks only about what can’t be undone."
+            }
+        }
+        var symbol: String { ["chat": "bubble.left", "plan": "list.bullet", "auto": "bolt", "full": "bolt.shield"][rawValue]! }
+    }
     enum Lock { case locked, checking, proven(Int), open([String]) }
 
     @Published var mode = Mode.idle
     @Published var goal = ""
+    @Published var access = Access(rawValue: UserDefaults.standard.string(forKey: "access") ?? "") ?? .auto { didSet { UserDefaults.standard.set(access.rawValue, forKey: "access") } }
     @Published var steps: [Step] = []
     @Published var message = ""
     @Published var question: Question?
@@ -28,13 +44,22 @@ final class Engine: ObservableObject {
     /// 1 is right for the screen. The person can nudge it.
     @Published var size = UserDefaults.standard.object(forKey: "size") as? Double ?? 1 { didSet { UserDefaults.standard.set(size, forKey: "size"); resized() } }
     @Published var scale: CGFloat = 1
-    /// Says the result out loud, with a voice that lives on this Mac.
-    @Published var speaks = UserDefaults.standard.object(forKey: "speaks") as? Bool ?? true { didSet { UserDefaults.standard.set(speaks, forKey: "speaks"); if !speaks { speaker.stop() } } }
+    /// Says the result out loud.
+    @Published var speaks = UserDefaults.standard.object(forKey: "speaks") as? Bool ?? true { didSet { UserDefaults.standard.set(speaks, forKey: "speaks"); if !speaks { hush() } } }
     /// How long the pointer is shown before each action, in milliseconds.
     @Published var pace = UserDefaults.standard.object(forKey: "pace") as? Int ?? 120 { didSet { UserDefaults.standard.set(pace, forKey: "pace"); sendPace() } }
     /// Read apps that name nothing from a picture of their window. Off at first.
     @Published var eyes = UserDefaults.standard.bool(forKey: "eyes") { didSet { UserDefaults.standard.set(eyes, forKey: "eyes"); send("eyes", ["on": eyes, "ask": true]) } }
     @Published var eyesAllowed = false
+    /// Speak with Fish Audio, which sends the spoken words to its servers. Off at first.
+    @Published var fishy = UserDefaults.standard.bool(forKey: "fish") { didSet { UserDefaults.standard.set(fishy, forKey: "fish") } }
+    @Published var fishModel = UserDefaults.standard.string(forKey: "fishModel") ?? "s3-pro-free" { didSet { UserDefaults.standard.set(fishModel, forKey: "fishModel"); tellFish() } }
+    @Published var fishVoice = UserDefaults.standard.string(forKey: "fishVoice") ?? "" { didSet { UserDefaults.standard.set(fishVoice, forKey: "fishVoice"); tellFish() } }
+    @Published var fishState = ""
+    @Published var fishKeyed = false
+    @Published var fishOnline = false
+    private var fishKey = ""
+    private let fish = Fish()
     @Published var side = HorizontalAlignment.center
 
     @Published var known = false
@@ -83,6 +108,44 @@ final class Engine: ObservableObject {
         sendPace()
         send("eyes", ["on": eyes])
     }
+    /// Only called before this app locks itself offline, and only if it was turned on.
+    func launchFish(helper: URL) {
+        guard fishy else { return }
+        fishKey = Fish.Key.read() ?? ""
+        fishKeyed = !fishKey.isEmpty
+        fish.heard = { event, why, text in
+            switch event {
+            case "valid": self.fishState = "Your key works."
+            case "started": self.fishState = "Working."
+            case "failed":
+                self.fishState = why
+                // Never silent: the Mac's own voice takes over.
+                if let text, self.speaks { self.speaker.say(text) }
+            default: break
+            }
+        }
+        fish.launch(helper: helper)
+        fishOnline = fish.running
+        tellFish()
+    }
+    private func tellFish() { if !fishKey.isEmpty { fish.send(["key": fishKey, "model": fishModel, "voice": fishVoice.trimmingCharacters(in: .whitespacesAndNewlines)]) } }
+    func saveFishKey(_ key: String) {
+        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Fish.Key.save(key) else { fishState = "The key couldn’t be saved in your keychain."; return }
+        fishKey = key
+        fishKeyed = !key.isEmpty
+        fishState = ""
+        tellFish()
+        if fishKeyed { fish.send(["warm": true]) }
+    }
+    private var useFish: Bool { fishy && fishKeyed && fish.running }
+    func speak(_ text: String) {
+        if useFish { fish.send(["say": Speaker.short(text)]) } else { speaker.say(text) }
+    }
+    func hush() {
+        speaker.stop()
+        fish.send(["stop": true])
+    }
     private func sendPace() { send("pace", ["millis": pace]) }
 
     func send(_ command: String, _ extra: [String: Any] = [:]) {
@@ -118,12 +181,12 @@ final class Engine: ObservableObject {
         case "question":
             guard let kind = Question.Kind(rawValue: e["kind"] as? String ?? "") else { return }
             armedAt = Date().addingTimeInterval(0.5)
-            question = Question(kind: kind, text: (e["why"] ?? e["question"]) as? String ?? "")
+            question = Question(kind: kind, text: (e["steps"] as? [String])?.enumerated().map { "\($0 + 1). \($1)" }.joined(separator: "\n") ?? (e["why"] ?? e["question"]) as? String ?? "")
             reveal()
         case "finished":
             let stopped = e["outcome"] as? String == "stopped", text = (e["message"] ?? e["why"]) as? String ?? ""
             finish(stopped ? "Stopped." : text)
-            if !stopped, speaks { speaker.say(text) }
+            if !stopped, speaks { speak(text) }
         case "problem":
             message = e["why"] as? String ?? ""
         case "verified":
@@ -181,7 +244,7 @@ final class Engine: ObservableObject {
     var now: String? {
         guard mode == .working else { return nil }
         if stopping { return "Stopping" }
-        guard let s = steps.last else { return waking ? "Waking up" : "Thinking" }
+        guard let s = steps.last else { return waking ? "Waking up" : access == .plan ? "Planning" : "Thinking" }
         return s.failed ? "Trying another way" : s.note
     }
 
@@ -194,7 +257,7 @@ final class Engine: ObservableObject {
     func hint() {
         hinting?.invalidate()
         let text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard mode != .working, ready, text.count > 5 else { return }
+        guard mode != .working, ready, text.count > 5, access == .auto || access == .full else { return }
         hinting = .scheduledTimer(withTimeInterval: 0.22, repeats: false) { _ in
             MainActor.assumeIsolated { if self.mode != .working { self.send("hint", ["goal": text]) } }
         }
@@ -202,7 +265,7 @@ final class Engine: ObservableObject {
 
     /// Puts the last answer away, and stops reading it out.
     func dismiss() {
-        speaker.stop()
+        hush()
         message = ""
     }
 
@@ -216,8 +279,8 @@ final class Engine: ObservableObject {
         steps = []
         dismiss()
         mode = .working
-        send("start", ["goal": text])
-        if speaks { speaker.warm() }
+        send("start", ["goal": text, "mode": access.rawValue])
+        if speaks { if useFish { fish.send(["warm": true]) } else { speaker.warm() } }
     }
 
     func answer(_ yes: Bool, text: String? = nil) {
@@ -275,7 +338,7 @@ final class Engine: ObservableObject {
     func beginListening() {
         guard mode == .idle else { return }
         guard ready else { return openSetup() }
-        speaker.stop()
+        hush()
         send("warm")
         guard Voice.ready else {
             if Voice.refused { message = "I can’t hear you yet. Allow Microphone and Speech Recognition for Berkelium Dive in System Settings, under Privacy & Security." } else { requestHearing() }

@@ -217,7 +217,7 @@ struct Panel: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).animation(.easeOut(duration: 0.16), value: engine.now)
                 RoundButton(symbol: "stop.fill", label: "Stop", style: .solid) { engine.stop() }.disabled(engine.stopping)
             } else {
-                TextField("", text: $engine.goal, prompt: Text("What should I do?"), axis: .vertical)
+                TextField("", text: $engine.goal, prompt: Text(engine.access == .chat ? "Ask me anything" : "What should I do?"), axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(1...6).focused($typing).padding(.vertical, pt(4))
                     .onSubmit { engine.start() }
                     .onChange(of: engine.goal) { text in
@@ -227,6 +227,7 @@ struct Panel: View {
                         engine.hint()
                     }
                     .accessibilityLabel("Ask Berkelium Dive")
+                AccessMenu(engine: engine)
                 if wide {
                     RoundButton(symbol: "arrow.up", label: "Start", style: .solid) { engine.start() }
                 } else {
@@ -235,7 +236,7 @@ struct Panel: View {
             }
         }
         .padding(.leading, pt(12)).padding(.trailing, pt(10)).padding(.vertical, pt(working ? 7 : 8))
-        .frame(width: pt(wide ? 360 : 272))
+        .frame(width: pt(wide ? 380 : 320))
         .glass(20)
         .animation(still ? nil : .spring(response: 0.3, dampingFraction: 0.88), value: wide)
     }
@@ -260,6 +261,27 @@ struct Panel: View {
             .glass(18)
         }
         .padding(.top, pt(6))
+    }
+}
+
+/// The one place that says how much it may do by itself.
+struct AccessMenu: View {
+    @ObservedObject var engine: Engine
+    var body: some View {
+        Menu {
+            Picker("Mode", selection: $engine.access) {
+                ForEach(Engine.Access.allCases) { a in Label { Text(a.name); Text(a.note) } icon: { Image(systemName: a.symbol) }.tag(a) }
+            }.pickerStyle(.inline).labelsHidden()
+        } label: {
+            HStack(spacing: pt(3)) {
+                Text(engine.access == .full ? "Full" : engine.access.name).font(Look.font(11.5, .medium))
+                Image(systemName: "chevron.down").font(.system(size: pt(7), weight: .bold))
+            }
+            .foregroundStyle(engine.access == .full ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
+            .padding(.horizontal, pt(8)).frame(height: pt(22)).background(.primary.opacity(0.07), in: Capsule()).contentShape(Capsule())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help(engine.access.note).accessibilityLabel("Mode: \(engine.access.name)")
     }
 }
 
@@ -320,18 +342,21 @@ struct Asking: View {
     private var title: String {
         switch question.kind {
         case .approve: return question.text.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+        case .plan: return "Here’s the plan"
         case .detail: return question.text
         case .resume: return "Paused while you took over"
         }
     }
     /// What would be typed or replaced, under the question.
     private var details: String {
+        if question.kind == .plan { return question.text }
         let parts = question.text.split(separator: "\n", maxSplits: 1)
         return question.kind == .approve && parts.count > 1 ? String(parts[1]) : ""
     }
     private var more: String? {
         switch question.kind {
         case .approve: return "Nothing happens unless you approve."
+        case .plan: return "Nothing happens until you start it."
         case .detail: return nil
         case .resume: return "Shall I carry on?"
         }
@@ -339,6 +364,7 @@ struct Asking: View {
     private var labels: (no: String, yes: String) {
         switch question.kind {
         case .approve: return ("Dismiss", "Approve")
+        case .plan: return ("Cancel", "Start")
         case .detail: return ("Cancel task", "Answer")
         case .resume: return ("Stop", "Carry on")
         }

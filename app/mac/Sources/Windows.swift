@@ -9,7 +9,7 @@ struct Setup: View {
         VStack(spacing: 0) {
             Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 68, height: 68).accessibilityHidden(true)
             Text("Set up Berkelium Dive").font(.system(size: 24, weight: .bold)).padding(.top, 10)
-            Text("Everything stays on this Mac.").foregroundStyle(.secondary).padding(.top, 4)
+            Text(engine.fishy ? "Everything but the spoken words stays on this Mac." : "Everything stays on this Mac.").foregroundStyle(.secondary).padding(.top, 4)
             VStack(spacing: 12) {
                 row("cursorarrow.click.2", Setup.access, engine.reopen ? "Allowed. Berkelium Dive needs to reopen to use it." : "Lets Berkelium Dive read button names, click and type.", ok: engine.accessibility) {
                     if engine.reopen { Button("Reopen") { engine.relaunch() } } else { Button("Allow") { engine.requestAccess() } }
@@ -45,6 +45,7 @@ struct Setup: View {
 struct Settings: View {
     @ObservedObject var engine: Engine
     @State private var deleted = false
+    @State private var key = ""
 
     var body: some View {
         Form {
@@ -63,7 +64,8 @@ struct Settings: View {
                 LabeledContent("Open or talk", value: "⌃ ⌥ Space")
             } footer: { Text("Tap the shortcut to type. Hold it to talk.").foregroundStyle(.secondary) }
             Section {
-                Toggle(isOn: $engine.speaks) { Text("Say it when done"); Text("Spoken on this Mac by \(engine.speaker.name).") }
+                Toggle(isOn: $engine.speaks) { Text("Say it when done"); Text(engine.fishy ? "Spoken by Fish Audio." : "Spoken on this Mac by \(engine.speaker.name).") }
+                if engine.speaks { fish }
                 Toggle(isOn: $engine.eyes) { Text("Read apps with unnamed buttons"); Text(engine.eyes && !engine.eyesAllowed ? "Allow Screen Recording in System Settings, then reopen Berkelium Dive." : "Reads the words in a picture of the app’s window. The picture never leaves memory.") }
                 Picker("Pointer speed", selection: $engine.pace) {
                     Text("Easy to follow").tag(300)
@@ -81,11 +83,32 @@ struct Settings: View {
         }
         .formStyle(.grouped).frame(width: 480, height: 580)
     }
+    @ViewBuilder private var fish: some View {
+        Toggle(isOn: $engine.fishy) { Text("Use Fish Audio’s voice"); Text("Sends what it says to Fish Audio. That can include words from your screen.") }
+        if engine.fishy != engine.fishOnline {
+            LabeledContent { Button("Reopen") { engine.relaunch() } } label: { Text("Reopen to \(engine.fishy ? "start" : "stop") using it") }
+        } else if engine.fishy {
+            LabeledContent {
+                if engine.fishKeyed {
+                    Button("Hear it") { engine.speak("Hi, this is how I sound now.") }
+                    Button("Remove") { engine.saveFishKey("") }
+                } else {
+                    SecureField("", text: $key, prompt: Text("Paste it here")).labelsHidden().textFieldStyle(.roundedBorder).frame(width: 120)
+                    Button("Save") { engine.saveFishKey(key); key = "" }.disabled(key.isEmpty)
+                }
+            } label: { Text("API key"); Text(engine.fishState.isEmpty ? "From fish.audio/app/api-keys. Kept in your keychain." : engine.fishState) }
+            Picker("Quality", selection: $engine.fishModel) {
+                Text("Free").tag("s3-pro-free")
+                Text("Pro, paid by use").tag("s3-pro")
+            }
+            TextField("Voice ID", text: $engine.fishVoice, prompt: Text("Optional"))
+        }
+    }
     private var lock: String {
         switch engine.lock {
-        case .locked: return "Berkelium Dive can’t reach the internet."
+        case .locked: return engine.fishOnline ? "Only the Fish Audio voice can go online." : "Berkelium Dive can’t reach the internet."
         case .checking: return "Trying to get online…"
-        case .proven(let n): return "Tried \(n) ways to get online. All blocked."
+        case .proven(let n): return "Tried \(n) ways to get online. All blocked." + (engine.fishOnline ? " The Fish Audio voice is separate." : "")
         case .open(let names): return "Not locked: \(names.joined(separator: ", "))"
         }
     }

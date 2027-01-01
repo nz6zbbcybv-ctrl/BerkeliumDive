@@ -15,7 +15,7 @@ pub struct Model {
 }
 
 /// Families that follow the instructions well in our own tests come first.
-const FAMILIES: &[&str] = &["qwen3moe", "qwen3", "qwen2", "gemma3", "llama"];
+const FAMILIES: &[&str] = &["qwen3moe", "qwen3", "qwen2", "gemma4", "gemma3", "llama"];
 
 /// Usable models, best first for a computer with this much memory.
 pub fn find() -> Vec<Model> {

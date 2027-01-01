@@ -1,7 +1,7 @@
 //! Berkelium Dive in a terminal.
 
 use berkelium_core::log::{folder, Log};
-use berkelium_core::{Agent, Answer, Event, Outcome, Question, Session};
+use berkelium_core::{Agent, Answer, Event, Mode, Outcome, Question, Session};
 use std::io::{BufRead, IsTerminal, Write};
 
 const HELP: &str = "berkelium verify           prove that it cannot reach the internet
@@ -33,6 +33,7 @@ impl Session for Terminal {
         }
         match question {
             Question::Approve { why } => print!("  {why}\n  Go ahead? [y/N] "),
+            Question::Plan { steps } => print!("  The plan:\n{}  Go ahead? [y/N] ", steps.iter().map(|s| format!("  - {s}\n")).collect::<String>()),
             Question::Resume => print!("  You moved the mouse. Carry on? [y/N] "),
             Question::Detail { question } => {
                 print!("  {question}\n  > ");
@@ -138,6 +139,8 @@ fn run(goal: &str) -> i32 {
         session: &mut Terminal,
         log: &mut log,
         max_steps: 25,
+        mode: std::env::var("BERKELIUM_MODE").ok().and_then(|m| Mode::named(&m)).unwrap_or_default(),
+        past: &mut Vec::new(),
     }
     .run(goal);
     println!("{} steps, {:.1} s, thinking {:?} ms", brain.steps.len(), started.elapsed().as_secs_f32(), brain.steps);

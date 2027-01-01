@@ -8,8 +8,9 @@
 | `berkelium` | Reads apps, checks rules, acts, keeps the log | Blocked by macOS |
 | `berkelium-eyes` | Off unless you turn it on. Reads the words in a picture of one window, then ends | Blocked by macOS |
 | `berkelium-brain` | Runs the model | Blocked by macOS |
+| `berkelium-voice` | Off unless you turn it on. Sends the words to be spoken to Fish Audio and plays the sound | **Allowed**, secure web connections only |
 
-No part of Berkelium Dive can go online. They talk through private pipes. No ports are opened. If the lock can't be applied, Berkelium Dive refuses to start.
+Unless you turn on the Fish Audio voice, no part of Berkelium Dive can go online. With it on, only `berkelium-voice` can. It is given the words to say, your Fish Audio key and your voice settings. It can't read your home folder, write files or start programs, it contacts only `api.fish.audio`, and it follows no redirects. macOS can't limit it to one address, so that last part rests on [its code](app/mac/voice/main.swift). The key is kept in your keychain. The others talk through private pipes. No ports are opened. If the lock can't be applied, Berkelium Dive refuses to start.
 
 The lock ([crates/lock](crates/lock/src/lib.rs)) is a macOS sandbox profile that denies all networking, including name lookups, local ports and the system service that downloads files for other apps. Programs started by a locked process are locked too. Apple marks this interface as deprecated but uses it widely, and browsers rely on it.
 
@@ -25,6 +26,8 @@ The lock ([crates/lock](crates/lock/src/lib.rs)) is a macOS sandbox profile that
 
 ## What we don't defend against
 
+- **Full access mode choosing badly.** It presses unfamiliar buttons, changes settings, and renames or moves files without asking. Only what can't be undone still needs a yes.
+- **What Fish Audio does with the words,** if you use its voice.
 - **Actions you approve.** An approved "Send" sends.
 - **Apps that are online themselves.** Berkelium Dive can operate your browser. The rules cover that. The lock doesn't.
 - **Every risky button.** The word lists will miss some. An everyday word such as "Open" or "Done" can have consequences in an unusual app.

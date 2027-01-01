@@ -44,7 +44,10 @@ enum Snapshot {
         }
         state("1-type") { _ in }
         state("1-type-light", dark: false) { _ in }
+        state("1-full") { $0.access = .full }
+        state("1-chat-light", dark: false) { $0.access = .chat; $0.goal = "What does this page say?" }
         state("2-task", working)
+        state("3-plan", dark: false) { working($0); $0.question = .init(kind: .plan, text: "1. Open Finder\n2. Go to Downloads\n3. Move the invoice PDFs into Taxes") }
         state("2-talk") { $0.talking = true; $0.mode = .listening }
         state("2-talk-light", dark: false) { working($0); $0.talking = true }
         state("3-approve", dark: false) { working($0); $0.question = .init(kind: .approve, text: "Choose “Move to Trash” in Finder?") }
@@ -56,6 +59,7 @@ enum Snapshot {
         let back = Color(nsColor: .windowBackgroundColor)
         picture("7-setup", Setup(engine: sample { $0.accessibility = false }) {}.background(back), dark: false)
         picture("8-settings", Settings(engine: sample { _ in }).background(back), dark: false)
+        picture("8-settings-fish", Settings(engine: sample { $0.fishy = true; $0.fishOnline = true }).background(back), dark: false)
         picture("8-settings-smaller", Settings(engine: sample { $0.models.append(.init(name: "qwen2.5:14b-instruct", path: "b", gigabytes: 9)); $0.model = "b" }).background(back), dark: false)
     }
 }

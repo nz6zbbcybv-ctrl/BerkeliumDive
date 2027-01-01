@@ -150,6 +150,10 @@ impl Planner for Brain {
         self.steps.push(reply.millis);
         reply.text.ok_or_else(|| reply.error.unwrap_or_default())
     }
+    fn write(&mut self, system: &str, user: &str, grammar: &str) -> Result<String, String> {
+        let reply = self.ask(system, user, grammar, 400)?;
+        reply.text.ok_or_else(|| reply.error.unwrap_or_default())
+    }
 }
 
 impl Brain {

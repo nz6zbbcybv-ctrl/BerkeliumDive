@@ -35,8 +35,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         Engine.dropDeadPermission()
         do {
-            // Both lock themselves before doing anything else.
+            // Both lock themselves before doing anything else. The Fish Audio voice,
+            // if it was turned on, is the one helper that may go online.
             try engine.launch(helper: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/berkelium"))
+            engine.launchFish(helper: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/berkelium-voice"))
             guard lockNetwork() else { throw CocoaError(.featureUnsupported) }
         } catch {
             let alert = NSAlert()

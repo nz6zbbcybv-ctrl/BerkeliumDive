@@ -12,10 +12,11 @@ mkdir -p "$app/MacOS" "$app/Resources"
 swiftc -O -whole-module-optimization -parse-as-library -target "$(uname -m)-apple-macos13.0" app/mac/Sources/*.swift -o "$app/MacOS/berkelium-app"
 strip -x "$app/MacOS/berkelium-app"
 swiftc -O -target "$(uname -m)-apple-macos14.0" app/mac/eyes/main.swift -o "$app/MacOS/berkelium-eyes"
+swiftc -O -target "$(uname -m)-apple-macos13.0" app/mac/voice/main.swift -o "$app/MacOS/berkelium-voice"
 cp target/release/berkelium target/release/berkelium-brain "$app/MacOS/"
 cp app/mac/Resources/Info.plist "$app/"
 cp app/mac/Resources/icon.icns LICENSE NOTICES.md "$app/Resources/"
-for helper in berkelium-brain berkelium-eyes berkelium; do
+for helper in berkelium-brain berkelium-eyes berkelium-voice berkelium; do
   codesign --force --options runtime --sign "${SIGN_AS:--}" "$app/MacOS/$helper"
 done
 codesign --force --options runtime --entitlements app/mac/mac.entitlements --sign "${SIGN_AS:--}" "$out/Berkelium Dive.app"

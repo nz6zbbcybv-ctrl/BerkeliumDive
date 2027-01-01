@@ -76,9 +76,14 @@ fn main() -> Res<()> {
         .with_n_batch(BATCH as u32)
         .with_type_k(KvCacheType::Q8_0)
         .with_type_v(KvCacheType::Q8_0)
+        // Some models keep only a short window of what they read. Keeping all of
+        // it is what lets the next step reuse this one.
+        .with_swa_full(true)
         .with_flash_attention_policy(1);
     let mut ctx = model.new_context(&backend, params)?;
     let template = model.chat_template(None)?;
+    // Gemma 4 marks its turns in a way the library doesn't know yet.
+    let gemma = template.to_str().is_ok_and(|t| t.contains("<|turn>"));
 
     let mut out = std::io::stdout().lock();
     writeln!(out, "{{\"ready\":true}}")?;
@@ -104,17 +109,25 @@ fn main() -> Res<()> {
         let mut answer = |line: &str| -> Res<Reply> {
             let req: Request = serde_json::from_str(line)?;
             let chat = [
-                LlamaChatMessage::new("system".into(), req.system)?,
-                LlamaChatMessage::new("user".into(), req.user)?,
+                LlamaChatMessage::new("system".into(), req.system.clone())?,
+                LlamaChatMessage::new("user".into(), req.user.clone())?,
             ];
-            let prompt = model.apply_chat_template(&template, &chat, true)?;
+            let prompt = if gemma {
+                format!("<bos><|turn>system\n{}<turn|>\n<|turn>user\n{}<turn|>\n<|turn>model\n", req.system.trim(), req.user.trim())
+            } else {
+                model.apply_chat_template(&template, &chat, true)?
+            };
             let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true);
             if tokens.len() + req.max_tokens > CONTEXT as usize {
                 return Err("The screen has too much on it to fit in the model's memory.".into());
             }
             let mut keep = held.iter().zip(&tokens).take_while(|(a, b)| a == b).count();
             keep = keep.min(tokens.len() - 1);
-            ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None)?;
+            // Some models can't forget only the end. Then start again.
+            if !ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None)? {
+                ctx.clear_kv_cache();
+                keep = 0;
+            }
             held.truncate(keep);
 
             let mut batch = LlamaBatch::new(BATCH, 1);

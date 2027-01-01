@@ -133,7 +133,7 @@ fn whole_tasks() {
         let mut d = Pretend { app: "Finder".into(), display: "0".into(), files: ["alpha.txt", "beta.txt", "old notes.txt"].map(String::from).to_vec(), ..Default::default() };
         let mut p = Person { says, asked: vec![], notes: vec![] };
         let t = std::time::Instant::now();
-        let o = Agent { desktop: &mut d, planner: &mut brain, session: &mut p, log: &mut Log::off(), max_steps: 25 }.run(goal);
+        let o = Agent { desktop: &mut d, planner: &mut brain, session: &mut p, log: &mut Log::off(), max_steps: 25, mode: Default::default(), past: &mut vec![] }.run(goal);
         let said = match &o { Outcome::Done { message } => message.clone(), o => format!("{o:?}") };
         let ok = check(&d, &p, &said);
         good += ok as usize;
