@@ -49,7 +49,7 @@ This app doesn't name its controls, so you also get a picture of its window. Tru
 {"note":"Press play","do":"click_seen","what":"the round play button under the video","times":1}   say what it looks like and where it is, so it can be found. Use times 2 to open something
 {"note":"Put the clip on the timeline","do":"drag_seen","what":"the beach clip, top left","onto":"the empty timeline at the bottom"}
 {"note":"Type the title","do":"type_text","text":"My film"}   types where the cursor is, so click the field first
-Prefer choose_menu or a keyboard shortcut when you know one: they are surer than the picture. If a window or question is in front, deal with it first. After each step compare the new picture with what you expected."#;
+To change a text area or field that is on the list, use set_text with its number at once, without clicking it. Prefer choose_menu or a keyboard shortcut when you know one: they are surer than the picture. If a window or question is in front, deal with it first. After each step compare the new picture with what you expected."#;
 
 pub fn system(screen: &Screen) -> String {
     format!("{SYSTEM}{}", if screen.picture.is_some() { SEEING } else { "" })
@@ -108,6 +108,14 @@ pub fn with_menus(user: String, offers: &[String]) -> String {
     }
     let (start, end) = user.rsplit_once("\nThe goal, from the person you work for:").unwrap_or((&user, ""));
     format!("{start}\nMenu items in this app that may fit the goal, for choose_menu: {}\n\nThe goal, from the person you work for:{end}", offers.join(", "))
+}
+
+/// Which part of a longer request to do now. The whole request stays in view.
+pub fn with_part(user: String, done: &[String], now: &str) -> String {
+    let (start, end) = user.rsplit_once("\nThe goal, from the person you work for:").unwrap_or((&user, ""));
+    let (goal, _) = end.trim_start().split_once('\n').unwrap_or((end, ""));
+    let done = if done.is_empty() { String::new() } else { format!("Already done: {}. ", done.iter().map(|d| clean(d, 200)).collect::<Vec<_>>().join("; ")) };
+    format!("{start}\nThe goal, from the person you work for: {goal}\n{done}Do ONLY this part now: {}\nIf the screen already shows that this part is done, use done. Otherwise choose the next step for it.", clean(now, 600))
 }
 
 /// A reply to a bare greeting. It needs no model, so it is instant.

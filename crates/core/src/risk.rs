@@ -456,7 +456,7 @@ fn lasting(action: &Action, screen: &Screen) -> bool {
         _ if is(app, SHELLS) => true,
         Action::Click { id } => screen.element(*id).is_none_or(|e| risky(&e.name)),
         Action::ClickSeen { what, .. } => risky(what),
-        Action::DragSeen { what, onto, .. } => risky(what) || risky(onto),
+        Action::DragSeen { what, onto, .. } => risky(what) || has(onto, &["trash", "bin", "delete", "send", "share", "install", "buy"]).is_some(),
         Action::TypeText { text } | Action::SetText { text, .. } | Action::ReplaceText { new: text, .. } => text.contains('\n') && !is(app, QUIET),
         Action::MoveFile { into, .. } => screen.element(*into).is_none_or(|e| matches!(file_name(e).to_lowercase().as_str(), "trash" | "bin")),
         Action::ChooseMenu { path } => path.iter().any(|p| risky(p)) || (app == "com.apple.finder" && path.iter().any(|p| has(p, &["open"]).is_some())),

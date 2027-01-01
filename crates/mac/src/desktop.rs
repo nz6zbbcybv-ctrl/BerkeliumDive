@@ -376,7 +376,7 @@ impl Desktop for MacDesktop {
                 let actions = node.actions();
                 // Apps that draw themselves often light the button up and then do
                 // nothing. They need a real click.
-                let place = as_rect(&node.get("AXPosition"), &node.get("AXSize")).filter(|r| seen.picture.is_some() && r.size.width > 3. && r.size.height > 3.);
+                let place = as_rect(&node.get("AXPosition"), &node.get("AXSize")).filter(|r| seen.picture.is_some() && !matches!(role.as_str(), "field" | "text area") && r.size.width > 3. && r.size.height > 3.);
                 if let Some(r) = place {
                     app.set_flag("AXFrontmost", true);
                     sleep(Duration::from_millis(60));
@@ -1047,25 +1047,29 @@ fn owners() -> Vec<i32> {
     out
 }
 
-/// The app whose window is on top at this place.
-pub(crate) fn owner_at(x: f64, y: f64) -> Option<i32> {
+/// What would get a click here instead of this app, if anything.
+pub(crate) fn blocker(x: f64, y: f64, pid: i32) -> Option<String> {
     use core_foundation::base::{CFType, TCFType};
     use core_foundation::dictionary::CFDictionary;
     use core_foundation::number::CFNumber;
     use core_graphics::window::*;
     let list = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID)?;
-    list.iter().find_map(|w| {
+    for w in list.iter() {
         let d: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(*w as _) };
         let get = |k| d.find(unsafe { CFString::wrap_under_get_rule(k) });
         let number = |k| get(k).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
-        let bounds = get(unsafe { kCGWindowBounds })?;
+        let Some(bounds) = get(unsafe { kCGWindowBounds }) else { continue };
         let bounds: CFDictionary = unsafe { CFDictionary::wrap_under_get_rule(bounds.as_CFTypeRef() as _) };
-        let r = CGRect::from_dict_representation(&bounds)?;
+        let Some(r) = CGRect::from_dict_representation(&bounds) else { continue };
         let inside = x >= r.origin.x && y >= r.origin.y && x < r.origin.x + r.size.width && y < r.origin.y + r.size.height;
+        let owner = get(unsafe { kCGWindowOwnerName }).and_then(|v| v.downcast::<CFString>()).map(|n| n.to_string()).unwrap_or_default();
         // The system keeps see-through windows over the whole screen.
-        let system = get(unsafe { kCGWindowOwnerName }).and_then(|v| v.downcast::<CFString>()).is_some_and(|n| ["Window Server", "Dock"].contains(&n.to_string().as_str()));
-        (inside && !system && number(unsafe { kCGWindowAlpha }).unwrap_or(1.) > 0.05).then(|| number(unsafe { kCGWindowOwnerPID }).map(|p| p as i32)).flatten()
-    })
+        if !inside || ["Window Server", "Dock"].contains(&owner.as_str()) || number(unsafe { kCGWindowAlpha }).unwrap_or(1.) <= 0.05 {
+            continue;
+        }
+        return (number(unsafe { kCGWindowOwnerPID }) != Some(pid as f64)).then(|| if owner.is_empty() { "Another window".into() } else { owner });
+    }
+    Some("Nothing of this app".into())
 }
 
 fn front_window() -> Option<i32> {

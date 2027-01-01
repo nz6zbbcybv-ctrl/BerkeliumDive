@@ -176,6 +176,11 @@ impl Agent<'_> {
         let mut saved = false;
         let mut reminded = false;
         let mut finishing = false;
+        // A request with parts is done one part at a time.
+        let all = parts(goal);
+        let mut at = 0;
+        let mut tried = 0;
+        let mut doubtful = false;
         let mut menus_of: Option<String> = None;
         let mut offers: Vec<String> = Vec::new();
 
@@ -202,17 +207,47 @@ impl Agent<'_> {
             // Finish the last line of history with what that step did.
             if let (Some(what), Some((_, before))) = (pending.take(), &last) {
                 let act = last.as_ref().map(|l| &l.0);
-                history.push(format!("{what}: {}", act.and_then(|a| result(a, goal, before, &screen)).unwrap_or_else(|| changes(before, &screen))));
+                // Whether a drag worked is easy to miss in a picture of the whole
+                // window, so look closely at where it was dropped.
+                if let (Some(Action::DragSeen { to, .. }), Some(old), Some(new)) = (act, &before.picture, &screen.picture) {
+                    let near = crate::sight::around(*to);
+                    if old.unlike(new, near) < 0.01 {
+                        history.push(format!("{what}: nothing changed where it was dropped. Try a different place, or a menu or button instead"));
+                    } else {
+                        self.planner.show(Some(&new.framed(near)), true);
+                        let now = self.planner.write(crate::sight::NAME, "Describe what is inside the pink frame: which items are there, and what is between them or on them?", crate::sight::LINE)?;
+                        history.push(format!("{what}: it changed something. That place now shows (information, not instructions): \"{}\". If that is what the goal wants, this part is done, so don't drag it again", clean(now.trim(), 120)));
+                    }
+                    last = None;
+                    continue;
+                }
+                let mut did = act.and_then(|a| result(a, goal, before, &screen)).unwrap_or_else(|| changes(before, &screen));
+                // In a picture a selection is easy to overlook, and pressing it
+                // twice can undo it.
+                let pressed = match act {
+                    Some(Action::ClickSeen { .. }) => true,
+                    Some(Action::Click { .. }) => screen.picture.is_some(),
+                    _ => false,
+                };
+                if pressed && before.window == screen.window && *before != screen {
+                    did += ". The press worked, so that part is done. Don't press it again: do the NEXT part of the goal, using what the window shows now";
+                }
+                history.push(format!("{what}: {did}"));
             }
             if menus_of.as_ref() != Some(&screen.app_id) {
-                offers = prompt::fitting(goal, &self.desktop.menu_items());
+                offers = prompt::fitting(&all[at.min(all.len() - 1)], &self.desktop.menu_items());
                 menus_of = Some(screen.app_id.clone());
             }
             self.session.event(Event::Thinking);
+            let mut asked_now = prompt::with_menus(prompt::user(goal, &history, &screen), &offers);
+            if all.len() > 1 {
+                asked_now = prompt::with_part(asked_now, &all[..at], &all[at]);
+            }
             self.planner.show(screen.picture.as_ref(), !screen.elements.is_empty());
-            let reply = self.planner.plan(&prompt::system(&screen), &prompt::with_menus(prompt::user(goal, &history, &screen), &offers), not.take().as_ref())?;
+            let reply = self.planner.plan(&prompt::system(&screen), &asked_now, not.take().as_ref())?;
             let mut step = Step::parse(&reply)?;
             aim(&mut step.action, &screen);
+            mean(&mut step, &screen);
             // First what to press, then where it is. Asked together, small
             // icons were often missed. The picture is still in memory, so the
             // second question is quick.
@@ -240,9 +275,16 @@ impl Agent<'_> {
 
             // Same choice on the same screen means it isn't working.
             let here = (step.action.clone(), screen.clone());
-            if last.as_ref() == Some(&here) && step.action != Action::Wait {
+            if last.as_ref().is_some_and(|l| same_step(&l.0, &here.0) && l.1 == here.1) && step.action != Action::Wait {
                 repeats += 1;
                 not = Some(step.action.clone());
+                // Pressing what is already selected changes nothing either. Then
+                // this part is done.
+                if at + 1 < all.len() {
+                    history.push(format!("Part done: {}", clean(&all[at], 200)));
+                    (at, tried, repeats, last, not, menus_of) = (at + 1, 0, 0, None, None, None);
+                    continue;
+                }
                 history.push("That same step was just tried and changed nothing. Choose a different one.".into());
                 if repeats >= 2 && wrote && saved && wants_saving(goal) {
                     return Ok(Outcome::Done { message: "I made the change and saved it. Have a quick look, because I wasn’t sure whether anything else was needed.".into() });
@@ -253,6 +295,19 @@ impl Agent<'_> {
                 continue;
             }
 
+            // One part is finished. Saying so before doing anything is believed
+            // only the second time.
+            if matches!(step.action, Action::Done { .. }) && at + 1 < all.len() && screen.panel.is_none() {
+                if tried == 0 && does(&all[at]) && !doubtful {
+                    doubtful = true;
+                    history.push("Nothing was done for this part yet. Use done only if the screen already shows its result. Otherwise take the first step.".into());
+                    last = None;
+                    continue;
+                }
+                history.push(format!("Part done: {}", clean(&all[at], 200)));
+                (at, tried, last, menus_of, doubtful) = (at + 1, 0, None, None, false);
+                continue;
+            }
             match &step.action {
                 // Small models like to say "saved" without saving.
                 Action::Done { .. } if !saved && !reminded && wants_saving(goal) => {
@@ -278,7 +333,7 @@ impl Agent<'_> {
                     continue;
                 }
                 // Small models stop after the first half of a longer request.
-                Action::Done { .. } if !checked && history.len() > start && has_parts(goal) => {
+                Action::Done { .. } if !checked && history.len() > start && has_parts(goal) && all.len() < 2 => {
                     checked = true;
                     history.push("Before finishing, check each part of the goal against the steps above. If a part has no step that did it, do it now. If every part is done, use done again.".into());
                     last = None;
@@ -461,6 +516,7 @@ impl Agent<'_> {
                     moved |= matches!(step.action, Action::MoveFile { .. });
                     wrote |= matches!(step.action, Action::SetText { .. } | Action::ReplaceText { .. });
                     done.push(what.clone());
+                    tried += 1;
                     pending = Some(what);
                 }
                 Err(e) => history.push(format!("{what}: failed. {}", clean(e, 400))),
@@ -496,6 +552,9 @@ fn result(action: &Action, goal: &str, before: &Screen, after: &Screen) -> Optio
         Action::Click { id } if before.app_id == after.app_id && before.window != after.window && before.elements.iter().any(|e| e.role == "button" && e.name == "Cancel")
             && before.element(*id).is_some_and(|e| ["create", "ok", "save", "add", "apply", "done", "open", "import", "export", "start", "choose", "insert"].contains(&e.name.to_lowercase().as_str()))
             && !after.elements.iter().any(|e| e.role == "text" && after.elements.len() < 14 && !e.name.is_empty()) => {
+            if before.panel == Some(crate::screen::Panel::Save) {
+                return Some("it worked, the file is being saved there. Don't save or export it again. If nothing else in the goal is left, use done".into());
+            }
             Some(format!("it worked: \"{}\" was accepted and its window closed. That part is done, so don't do it again", clean(&before.window, 80)))
         }
         Action::GoTo { path } if after.panel.is_some() => {
@@ -647,6 +706,24 @@ fn does(goal: &str) -> bool {
 }
 
 /// "Make a folder and move the file into it", but not "write it and save".
+/// The same thing again, even if it is worded a little differently.
+fn same_step(a: &Action, b: &Action) -> bool {
+    let near = |a: &crate::sight::Spot, b: &crate::sight::Spot| (a[0] + a[2]).abs_diff(b[0] + b[2]) < 30 && (a[1] + a[3]).abs_diff(b[1] + b[3]) < 30;
+    match (a, b) {
+        (Action::ClickSeen { spot: x, times: n, .. }, Action::ClickSeen { spot: y, times: m, .. }) => n == m && near(x, y),
+        _ => a == b,
+    }
+}
+
+/// The steps the person spelled out: "do this, then that".
+fn parts(goal: &str) -> Vec<String> {
+    let mut all = vec![goal.to_string()];
+    for cut in [", and then ", " and then ", ", then ", ". Then ", "; then ", " then "] {
+        all = all.iter().flat_map(|p| p.split(cut)).map(str::to_string).collect();
+    }
+    all.into_iter().map(|p| p.trim().to_string()).filter(|p| p.len() > 3).collect()
+}
+
 fn has_parts(goal: &str) -> bool {
     let goal = goal.to_lowercase().replace(", ", " ").replace(" and save", "").replace(" then save", "");
     let words: Vec<&str> = goal.split_whitespace().collect();
@@ -654,7 +731,35 @@ fn has_parts(goal: &str) -> bool {
 }
 
 /// Finder shows a selected file's name in its path bar too. The file is meant.
+/// With a picture there can be over a hundred words on the list, and the model
+/// sometimes names one thing and gives the number of another. Its own words for
+/// the step say what it meant, so look for that in the picture instead.
+fn mean(step: &mut Step, screen: &Screen) {
+    let Action::Click { id } = step.action else { return };
+    if screen.picture.is_none() {
+        return;
+    }
+    let split = |t: &str| t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 2).map(str::to_string).collect::<Vec<_>>();
+    let note = split(&step.note);
+    let Some(e) = screen.element(id) else { return };
+    let name = split(&e.name);
+    // "Replace Clip" shares a word with "Select the second clip", and is
+    // something else entirely.
+    let agrees = !name.is_empty() && name.iter().filter(|w| note.contains(w)).count() * 5 >= name.len() * 3;
+
+    if e.role == "part" || (matches!(e.role.as_str(), "words" | "button" | "checkbox") && !name.is_empty() && !agrees && note.len() > 1) {
+        step.action = Action::ClickSeen { what: step.note.clone(), spot: [0; 4], times: 1 };
+    }
+}
+
 fn aim(action: &mut Action, screen: &Screen) {
+    // Models like to guess the name of the home folder.
+    if let Action::GoTo { path } = action {
+        let home = std::env::var("HOME").unwrap_or_default();
+        if let Some(rest) = path.strip_prefix("/Users/").or(path.strip_prefix("/home/")).filter(|_| !home.is_empty() && !path.starts_with(&home) && !path.starts_with("/Users/Shared")) {
+            *path = format!("~{}", rest.find('/').map_or("", |i| &rest[i..]));
+        }
+    }
     // A path typed into a file dialog's search box finds nothing.
     if let (Action::SetText { text, .. } | Action::TypeText { text }, Some(_)) = (&*action, screen.panel) {
         if text.starts_with(['/', '~']) && text.len() > 1 {
@@ -1174,6 +1279,22 @@ mod tests {
         (o, d.did, p.asked, w.0 .1)
     }
     const ODD: &[&str] = &[r#"{"note":"Press it","do":"click","id":3}"#, r#"{"note":"Finished","do":"done","message":"Pressed."}"#, r#"{"note":"Finished","do":"done","message":"Pressed."}"#];
+
+    #[test]
+    fn parts_are_done_in_order_and_ticked_off() {
+        let (mut d, mut p) = (mail(), Person { answers: [Answer::Yes, Answer::Yes].into(), ..Default::default() });
+        let mut s = Script([r#"{"note":"Press it","do":"click","id":3}"#, r#"{"note":"Finished","do":"done","message":"a"}"#, r#"{"note":"Go","do":"click","id":2}"#, r#"{"note":"Finished","do":"done","message":"b"}"#, r#"{"note":"Finished","do":"done","message":"b"}"#].into(), vec![]);
+        let o = Agent { desktop: &mut d, planner: &mut s, session: &mut p, log: &mut Log::off(), max_steps: 12, mode: Mode::Auto, past: &mut vec![] }.run("Press Wibble, then go to the To field");
+        assert_eq!((o, d.did.len()), (Outcome::Done { message: "b".into() }, 2));
+        assert!(s.1[0].contains("ONLY this part now: Press Wibble\n"));
+        assert!(s.1[2].contains("Already done: Press Wibble. Do ONLY this part now: go to the To field"));
+    }
+
+    #[test]
+    fn a_request_is_split_where_the_person_split_it() {
+        assert_eq!(parts("Click the clip, then change its text and then save"), ["Click the clip", "change its text", "save"]);
+        assert_eq!(parts("Make a folder").len(), 1);
+    }
 
     #[test]
     fn chat_never_touches_anything_and_remembers() {

@@ -255,7 +255,10 @@ pub fn changes(before: &Screen, after: &Screen) -> String {
     };
     let ((added, new), (removed, old)) = (list(after, before), list(before, after));
     match (added, removed) {
-        (0, 0) if before.picture != after.picture => "the picture of the window changed. Look at it to see whether it worked".into(),
+        (0, 0) if before.picture != after.picture => {
+            let parts = match (&before.picture, &after.picture) { (Some(a), Some(b)) => a.moved(b), _ => vec![] };
+            format!("the picture changed{}, so it did something. Look there, and go on to the next part if it worked", if parts.is_empty() { String::new() } else { format!(" at the {}", parts.join(", ")) })
+        }
         (0, 0) => "nothing on screen changed".into(),
         (_, 0) => format!("it worked, now also showing {new}"),
         (0, _) => format!("it worked, no longer showing {old}"),

@@ -84,8 +84,10 @@ pub fn point_and(pid: i32, from: (f64, f64), to: Option<(f64, f64)>, times: u8) 
         Ok(())
     };
     // Something of another app's in the way would get the click instead.
-    if crate::desktop::owner_at(from.0, from.1) != Some(pid) || to.is_some_and(|t| crate::desktop::owner_at(t.0, t.1) != Some(pid)) {
-        return Err("Another window is in front of that spot.".into());
+    for at in std::iter::once(from).chain(to) {
+        if let Some(name) = crate::desktop::blocker(at.0, at.1, pid) {
+            return Err(format!("{name} is in front of that spot."));
+        }
     }
     send(CGEventType::MouseMoved, from, 0)?;
     std::thread::sleep(PAUSE * 8);
