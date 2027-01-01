@@ -53,6 +53,17 @@ pub fn find() -> Vec<Model> {
     found.into_iter().map(|(_, m)| m).collect()
 }
 
+/// The second file that lets a model look at pictures, if it is next to the
+/// model and for the same size of it: "gemma-4-26B-it-mmproj.gguf".
+pub fn vision_for(model: &Path) -> Option<PathBuf> {
+    let size = |p: &Path| {
+        let name = p.file_stem()?.to_string_lossy().to_lowercase();
+        name.split(['-', '_', '.']).find(|t| t.ends_with('b') && t.trim_start_matches('e')[..].trim_end_matches('b').parse::<f32>().is_ok()).map(str::to_string)
+    };
+    let want = size(model)?;
+    walk(model.parent()?, 0).into_iter().find(|p| p.extension().is_some_and(|e| e == "gguf") && p.to_string_lossy().contains("mmproj") && size(p).as_ref() == Some(&want))
+}
+
 fn walk(dir: &Path, depth: usize) -> Vec<PathBuf> {
     let mut out = vec![];
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

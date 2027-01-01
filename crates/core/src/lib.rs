@@ -9,9 +9,11 @@ pub mod mode;
 pub mod prompt;
 pub mod risk;
 pub mod screen;
+pub mod sight;
 
 pub use action::Action;
 pub use agent::{made_up, Agent, Answer, Desktop, Event, Outcome, Planner, Question, Session};
 pub use mode::Mode;
 pub use risk::Risk;
-pub use screen::{Element, Screen};
+pub use screen::{Element, Panel, Screen};
+pub use sight::Picture;

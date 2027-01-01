@@ -224,7 +224,10 @@ fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
                 }
                 *shared.hinted.lock().unwrap() = goal.clone();
                 if let (Ok(screen), true) = (MacDesktop::new().look(), current()) {
-                    b.think_ahead(prompt::SYSTEM, &prompt::user(&goal, &[], &screen));
+                    // A picture can change before it is used, so it isn't thought about early.
+                    if screen.picture.is_none() {
+                        b.think_ahead(prompt::SYSTEM, &prompt::user(&goal, &[], &screen));
+                    }
                 }
                 shared.hinted.lock().unwrap().clear();
             }

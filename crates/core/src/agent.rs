@@ -19,6 +19,10 @@ pub trait Desktop {
     fn place(&self, _: &Action, _: &Screen) -> Option<[f64; 4]> {
         None
     }
+    /// What can be chosen from the menus of the app in front.
+    fn menu_items(&mut self) -> Vec<Vec<String>> {
+        vec![]
+    }
     /// True if the person has used the mouse or pressed Escape since `resume`.
     fn taken_over(&mut self) -> bool;
     /// Called when the person hands control to us, at the start or with a yes.
@@ -30,6 +34,9 @@ pub trait Desktop {
 pub trait Planner {
     /// `not` is a kind of action the answer may not use.
     fn plan(&mut self, system: &str, user: &str, not: Option<&Action>) -> Result<String, String>;
+    /// The picture that goes with what is asked next, until told otherwise.
+    /// `listed` is whether the screen also has numbered controls.
+    fn show(&mut self, _: Option<&crate::sight::Picture>, _listed: bool) {}
     /// Writes ordinary text instead of choosing an action.
     fn write(&mut self, _system: &str, _user: &str, _grammar: &str) -> Result<String, String> {
         Err("This model can only choose actions.".into())
@@ -109,6 +116,7 @@ impl Agent<'_> {
             Mode::Chat => {
                 // Talking still works where the screen can't be read.
                 let screen = self.desktop.look().ok();
+                self.planner.show(screen.as_ref().and_then(|s| s.picture.as_ref()), true);
                 let said = self.planner.write(mode::CHAT, &mode::chat(goal, self.past, screen.as_ref()), mode::TEXT)?.trim().to_string();
                 if self.session.stopped() {
                     return Ok(Outcome::Stopped);
@@ -121,6 +129,7 @@ impl Agent<'_> {
             }
             Mode::Plan => {
                 let screen = self.desktop.look()?;
+                self.planner.show(screen.picture.as_ref(), true);
                 let steps = mode::steps(&self.planner.write(mode::PLAN, &mode::plan(goal, &screen), mode::LIST)?);
                 if steps.is_empty() {
                     return Err("I couldn’t work out a plan for that.".into());
@@ -166,6 +175,9 @@ impl Agent<'_> {
         let mut doubted = false;
         let mut saved = false;
         let mut reminded = false;
+        let mut finishing = false;
+        let mut menus_of: Option<String> = None;
+        let mut offers: Vec<String> = Vec::new();
 
         if let Some(app) = open_only(goal) {
             // No need to think about this one, or to load a model for it.
@@ -192,10 +204,29 @@ impl Agent<'_> {
                 let act = last.as_ref().map(|l| &l.0);
                 history.push(format!("{what}: {}", act.and_then(|a| result(a, goal, before, &screen)).unwrap_or_else(|| changes(before, &screen))));
             }
+            if menus_of.as_ref() != Some(&screen.app_id) {
+                offers = prompt::fitting(goal, &self.desktop.menu_items());
+                menus_of = Some(screen.app_id.clone());
+            }
             self.session.event(Event::Thinking);
-            let reply = self.planner.plan(prompt::SYSTEM, &prompt::user(goal, &history, &screen), not.take().as_ref())?;
+            self.planner.show(screen.picture.as_ref(), !screen.elements.is_empty());
+            let reply = self.planner.plan(&prompt::system(&screen), &prompt::with_menus(prompt::user(goal, &history, &screen), &offers), not.take().as_ref())?;
             let mut step = Step::parse(&reply)?;
             aim(&mut step.action, &screen);
+            // First what to press, then where it is. Asked together, small
+            // icons were often missed. The picture is still in memory, so the
+            // second question is quick.
+            if screen.picture.is_some() {
+                let mut find = |what: &str| {
+                    let reply = self.planner.write(&prompt::system(&screen), &crate::sight::find(what), crate::sight::BOX)?;
+                    crate::sight::spot(&reply).ok_or_else(|| format!("I couldn’t find {what}."))
+                };
+                match &mut step.action {
+                    Action::ClickSeen { what, spot, .. } => *spot = find(what)?,
+                    Action::DragSeen { what, onto, spot, to } => (*spot, *to) = (find(what)?, find(onto)?),
+                    _ => {}
+                }
+            }
             // Asked to save, wrote something, and says it is finished without
             // having saved. The next step is not in doubt.
             let over = matches!(step.action, Action::Done { .. }) || already(&step.action, &screen);
@@ -228,6 +259,14 @@ impl Agent<'_> {
                     reminded = true;
                     self.log.write("refused", "Said it was finished without saving.");
                     history.push("Not finished: the goal says to save, and nothing has been saved yet. Press cmd+s now.".into());
+                    last = None;
+                    continue;
+                }
+                // "Done", with the file dialog it opened still waiting.
+                Action::Done { .. } if screen.panel.is_some() && !finishing => {
+                    finishing = true;
+                    self.log.write("refused", "Said it was finished with a file dialog open.");
+                    history.push("Not finished: a file dialog is still open. Choose the files and press its button, or press escape if it isn't needed.".into());
                     last = None;
                     continue;
                 }
@@ -353,7 +392,16 @@ impl Agent<'_> {
                 continue;
             }
             self.session.event(Event::Step { note: step.note.clone() });
-            let mut risk = assess_as(self.mode, &step.action, &screen, goal);
+            // The model says what it is pressing. Before the rules decide, it
+            // looks again at only that spot, without being told what to expect.
+            let mut judged = step.action.clone();
+            if let (Action::ClickSeen { what, spot, .. } | Action::DragSeen { what, spot, .. }, Some(picture)) = (&mut judged, &screen.picture) {
+                self.planner.show(Some(&picture.framed(*spot)), true);
+                let name = self.planner.write(crate::sight::NAME, "What is inside the pink frame?", crate::sight::LINE)?;
+                *what = format!("{}, which looks like: {}", clean(what, 60), clean(name.trim(), 90));
+                self.log.write("seen", &*what);
+            }
+            let mut risk = assess_as(self.mode, &judged, &screen, goal);
             if let Action::ChooseMenu { path } = &step.action {
                 // A confused model can make the same folder twenty times.
                 let times = menus.iter().filter(|m| *m == path).count();
@@ -415,7 +463,7 @@ impl Agent<'_> {
                     done.push(what.clone());
                     pending = Some(what);
                 }
-                Err(e) => history.push(format!("{what}: failed. {}", clean(e, 200))),
+                Err(e) => history.push(format!("{what}: failed. {}", clean(e, 400))),
             }
             last = Some(here);
             self.desktop.settle();
@@ -426,7 +474,7 @@ impl Agent<'_> {
 
 /// Why this text can't be typed, if it contains a detail from nowhere.
 pub fn made_up(action: &Action, goal: &str, history: &[String], screen: &Screen) -> Option<String> {
-    let (Action::SetText { text, .. } | Action::ReplaceText { new: text, .. }) = action else { return None };
+    let (Action::SetText { text, .. } | Action::TypeText { text } | Action::ReplaceText { new: text, .. }) = action else { return None };
     let known = format!("{goal}\n{}\n{}", history.join("\n"), screen.describe());
     invented(text, &known).map(|_| "You tried to type an address or number that nobody gave you. Use ask_user to ask for it.".into())
 }
@@ -443,6 +491,27 @@ fn result(action: &Action, goal: &str, before: &Screen, after: &Screen) -> Optio
             let e = after.elements.iter().find(|e| number(e).is_some_and(|n| (n - right).abs() <= right.abs().max(1.) * 1e-6))?;
             let next = if has_parts(goal) { ". To use it in another app, go there with open_app and type it. Copying isn't needed" } else { "" };
             Some(format!("it worked, the display shows the answer: {}{next}", clean(if e.value.is_empty() { &e.name } else { &e.value }, 40)))
+        }
+        // The form was filled in and accepted. Doing it again would make two.
+        Action::Click { id } if before.app_id == after.app_id && before.window != after.window && before.elements.iter().any(|e| e.role == "button" && e.name == "Cancel")
+            && before.element(*id).is_some_and(|e| ["create", "ok", "save", "add", "apply", "done", "open", "import", "export", "start", "choose", "insert"].contains(&e.name.to_lowercase().as_str()))
+            && !after.elements.iter().any(|e| e.role == "text" && after.elements.len() < 14 && !e.name.is_empty()) => {
+            Some(format!("it worked: \"{}\" was accepted and its window closed. That part is done, so don't do it again", clean(&before.window, 80)))
+        }
+        Action::GoTo { path } if after.panel.is_some() => {
+            let here = after.elements.iter().find(|e| e.role == "popup" && !e.value.is_empty()).map(|e| clean(&e.value, 80)).unwrap_or_default();
+            let last = path.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+            Some(if after.panel == Some(crate::screen::Panel::Save) {
+                format!("it worked, it will be saved in \"{here}\". Don't go there again. Check the name, then press the Save button")
+            } else if here == clean(last, 80) {
+                format!("it worked, the dialog is now in \"{here}\". Don't go there again. For everything in it press cmd+a, for one file use go_to with its full path. Then press the Open button")
+            } else {
+                format!("it worked, \"{}\" is chosen in \"{here}\". Don't go there again. Press the Open button", clean(last, 80))
+            })
+        }
+        Action::PressKeys { keys } if after.panel == Some(crate::screen::Panel::Open) && matches!(crate::action::parse_keys(keys), Some((m, k)) if m == ["cmd"] && k == "a") => {
+            let ready = after.elements.iter().any(|e| e.role == "button" && e.enabled && ["Open", "Import", "Choose"].contains(&e.name.as_str()));
+            Some(if ready { "it worked, every file here is chosen. Now press the Open button".into() } else { "nothing is chosen yet. Use go_to with the full path of a file first".into() })
         }
         // What was written there is out of sight now, and is often what the
         // rest of the goal is about.
@@ -586,6 +655,13 @@ fn has_parts(goal: &str) -> bool {
 
 /// Finder shows a selected file's name in its path bar too. The file is meant.
 fn aim(action: &mut Action, screen: &Screen) {
+    // A path typed into a file dialog's search box finds nothing.
+    if let (Action::SetText { text, .. } | Action::TypeText { text }, Some(_)) = (&*action, screen.panel) {
+        if text.starts_with(['/', '~']) && text.len() > 1 {
+            *action = Action::GoTo { path: text.trim().into() };
+            return;
+        }
+    }
     if screen.app_id != "com.apple.finder" {
         return;
     }
@@ -668,6 +744,10 @@ fn summary(action: &Action, screen: &Screen) -> String {
         Action::PressKeys { keys } => format!("Pressed {keys} in {app}"),
         Action::ChooseMenu { path } => format!("Chose {} in {app}", path.join(" > ")),
         Action::Scroll { id, down } => format!("Scrolled {} {}", if *down { "down" } else { "up" }, named(id)),
+        Action::GoTo { path } => format!("Went to \"{}\" in the file dialog", clean(path, 300)),
+        Action::ClickSeen { what, times, .. } => format!("{} {} in the picture of {app}", if *times == 2 { "Double-clicked" } else { "Clicked" }, clean(what, 80)),
+        Action::DragSeen { what, .. } => format!("Dragged {} in the picture of {app}", clean(what, 80)),
+        Action::TypeText { text } => format!("Typed \"{}\" in {app}", lines(text, 200)),
         Action::Wait => "Waited".into(),
         Action::AskUser { .. } => "Asked a question".into(),
         Action::Done { .. } => "Finished".into(),

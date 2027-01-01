@@ -1,6 +1,6 @@
 use crate::ax::{as_nodes, as_rect, as_text, Node};
 use crate::eyes::{self, Sight};
-use crate::input::{click, press, type_text, Watch};
+use crate::input::{as_keyboard, point_and, press, type_text, typing_is_secret, Watch};
 use core_foundation::array::CFArray;
 use core_foundation::string::CFString;
 use core_graphics::geometry::CGRect;
@@ -37,6 +37,10 @@ pub struct MacDesktop {
     opening: bool,
     /// Finder shows a new copy or folder up to a second after it is made.
     slow: bool,
+    /// Where the last file dialog was sent.
+    folder: Option<String>,
+    /// The app and window last found to describe itself well.
+    fluent: Option<(String, String)>,
 }
 
 impl Default for MacDesktop {
@@ -81,6 +85,8 @@ impl MacDesktop {
             page: false,
             opening: false,
             slow: false,
+            folder: None,
+            fluent: None,
         }
     }
 
@@ -88,7 +94,7 @@ impl MacDesktop {
         if let Some(pid) = self.pid.filter(|p| running(*p).is_some()) {
             return Ok(pid);
         }
-        let pid = Node::focused_app().filter(|p| !ours(*p)).or_else(front_window).ok_or("No app is open to work in.")?;
+        let pid = in_front().or_else(front_window).ok_or("No app is open to work in.")?;
         self.pid = Some(pid);
         Ok(pid)
     }
@@ -100,10 +106,17 @@ impl MacDesktop {
         // Electron apps only describe themselves when asked to.
         app.set_flag("AXManualAccessibility", true);
 
-        let window = app
-            .node("AXFocusedWindow")
-            .or_else(|| app.node("AXMainWindow"))
-            .or_else(|| app.nodes("AXWindows").into_iter().next());
+        // Some apps keep a tiny helper window that can take the focus.
+        let real = |w: &Node| as_rect(&w.get("AXPosition"), &w.get("AXSize")).is_none_or(|r| r.size.width > 90. && r.size.height > 50.);
+        // A message that blocks the rest of the app comes first, whatever has the focus.
+        let focused = app.node("AXFocusedWindow").filter(real);
+        let blocks = |w: &Node| w.flag("AXModal") == Some(true);
+        let window = focused.clone().filter(blocks)
+            .or_else(|| app.nodes("AXWindows").into_iter().find(|w| real(w) && blocks(w)))
+            .or(focused)
+            .or_else(|| app.node("AXMainWindow").filter(real))
+            .or_else(|| app.nodes("AXWindows").into_iter().find(real))
+            .or_else(|| app.node("AXFocusedWindow"));
         let mut screen = Screen { app: name, app_id: id, ..Default::default() };
         if let Some(bar) = app.node("AXMenuBar") {
             screen.menus = bar.nodes("AXChildren").iter().skip(1).map(|m| m.text("AXTitle")).filter(|t| !t.is_empty()).collect();
@@ -114,6 +127,7 @@ impl MacDesktop {
             return Ok(screen);
         };
         screen.window = window.text("AXTitle");
+        screen.panel = panel_of(&window);
         let mut walk = Walk {
             names: &self.names,
             inner: &self.inner,
@@ -177,13 +191,17 @@ impl MacDesktop {
         let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
             sleep(Duration::from_millis(80));
-            let Some(pid) = Node::focused_app().filter(|p| !ours(*p)).or_else(front_window) else { continue };
+            let Some(pid) = in_front().or_else(front_window) else { continue };
             let named = running(pid).is_some_and(|(n, _)| {
                 let n = n.to_lowercase();
                 n.contains(&wanted) || wanted.contains(&n)
             });
             if named || (Some(pid) != before && Instant::now() + Duration::from_secs(5) > deadline) {
                 self.pid = Some(pid);
+                // Stage Manager can leave an app's window at the side of the screen.
+                if let Some(w) = Node::app(pid).node("AXMainWindow") {
+                    w.perform("AXRaise");
+                }
                 return Ok(());
             }
         }
@@ -191,13 +209,27 @@ impl MacDesktop {
     }
 
     fn menu(&self, app: &Node, path: &[String]) -> Result<(), String> {
-        let mut level = app.node("AXMenuBar").ok_or("This app has no menus.")?;
+        let bar = app.node("AXMenuBar").ok_or("This app has no menus.")?;
+        // Where the thing wanted really is, if it is in another menu.
+        let elsewhere = || {
+            let want = path.last().map(|p| plain(p)).unwrap_or_default();
+            let words: Vec<&str> = want.split_whitespace().collect();
+            let mut found: Vec<_> = menu_items(app).into_iter().filter_map(|p| {
+                let t = plain(p.last()?);
+                (!words.is_empty() && words.iter().all(|w| t.split_whitespace().any(|x| x == *w))).then(|| (t != want, t.len(), serde_json::json!(p).to_string()))
+            }).collect();
+            found.sort();
+            found.truncate(3);
+            if found.is_empty() { String::new() } else { format!(" It may be one of these instead: {}", found.into_iter().map(|f| f.2).collect::<Vec<_>>().join(" or ")) }
+        };
+        let mut level = bar.clone();
         for (i, want) in path.iter().enumerate() {
             let items = level.nodes("AXChildren");
             // Exact names only. "Move" must never match "Move to Trash".
             let Some(item) = items.iter().find(|m| plain(&m.text("AXTitle")) == plain(want)) else {
                 let names: Vec<_> = items.iter().map(|m| m.text("AXTitle")).filter(|t| !t.is_empty()).take(40).collect();
-                return Err(format!("There is no \"{want}\" here. Choices: {}", names.join(", ")));
+                let better = elsewhere();
+                return Err(if better.is_empty() { format!("There is no \"{want}\" here. Choices: {}", names.join(", ")) } else { format!("There is no \"{want}\" here.{better}") });
             };
             if i + 1 == path.len() {
                 if item.flag("AXEnabled") == Some(false) {
@@ -230,10 +262,27 @@ impl Desktop for MacDesktop {
             sleep(Duration::from_millis(120));
             screen = self.read()?;
         }
-        self.sights = match self.pid {
-            Some(pid) if eyes::wanted(&screen) => eyes::read(pid),
-            _ => vec![],
+        (self.sights, screen.picture) = match self.pid {
+            Some(pid) if eyes::may(&screen) => {
+                // Looking is quick but not free, so an app that describes its
+                // window well isn't looked at again until that window changes.
+                let here = (screen.app_id.clone(), screen.window.clone());
+                if self.fluent.as_ref() == Some(&here) || (self.page && BROWSERS.contains(&screen.app_id.as_str())) {
+                    (vec![], None)
+                } else {
+                    let seen = eyes::read(pid);
+                    if eyes::silent(&screen) || eyes::leaves_out(&screen, &seen.0) {
+                        seen
+                    } else {
+                        self.fluent = Some(here);
+                        (vec![], None)
+                    }
+                }
+            }
+            _ => (vec![], None),
         };
+        // A button that has a name is surer than the same word in the picture.
+        self.sights.retain(|s| !screen.elements.iter().any(|e| e.enabled && !e.name.is_empty() && e.name.eq_ignore_ascii_case(s.text.trim())));
         eyes::add(&mut screen, self.nodes.len() as u32 + 1, &self.sights);
         Ok(screen)
     }
@@ -270,16 +319,75 @@ impl Desktop for MacDesktop {
                     return Err("That control changed or is gone.".into());
                 }
                 app.set_flag("AXFrontmost", true);
-                let now = eyes::still_there(&was, &eyes::read(pid)).ok_or("Those words moved or are gone.")?;
+                let now = eyes::still_there(&was, &eyes::read(pid).0).ok_or("Those words moved or are gone.")?;
                 if self.watch.touched() {
                     return Err("You took over before I clicked.".into());
                 }
-                click(pid, now.x + now.w / 2., now.y + now.h / 2.)
+                let done = point_and(pid, (now.x + now.w / 2., now.y + now.h / 2.), None, 1);
+                self.watch.moved();
+                sleep(Duration::from_millis(350));
+                done
+            }
+            Action::ClickSeen { spot, .. } | Action::DragSeen { spot, .. } => {
+                let was = seen.picture.as_ref().ok_or("There is no picture of this window.")?;
+                app.set_flag("AXFrontmost", true);
+                sleep(Duration::from_millis(60));
+                let now = eyes::read(pid).1.ok_or("I couldn't look at the window again.")?;
+                if was.unlike(&now, *spot) > 0.25 {
+                    return Err("That part of the window changed before I could press it. Look again.".into());
+                }
+                if self.watch.touched() {
+                    return Err("You took over before I clicked.".into());
+                }
+                let middle = |s: [f64; 4]| (s[0] + s[2] / 2., s[1] + s[3] / 2.);
+                let from = middle(now.on_screen(*spot));
+                let done = match action {
+                    Action::DragSeen { to, .. } => point_and(pid, from, Some(middle(now.on_screen(*to))), 1),
+                    Action::ClickSeen { times, .. } => point_and(pid, from, None, *times),
+                    _ => Ok(()),
+                };
+                self.watch.moved();
+                sleep(Duration::from_millis(350));
+                done
+            }
+            Action::GoTo { path } => {
+                app.set_flag("AXFrontmost", true);
+                sleep(Duration::from_millis(250));
+                if self.watch.touched() {
+                    return Err("You took over before I could go there.".into());
+                }
+                let went = as_keyboard(|| go_to(&app, pid, path));
+                self.watch.moved();
+                sleep(Duration::from_millis(700));
+                self.folder = went.is_ok().then(|| path.clone());
+                went
+            }
+            Action::TypeText { text } => {
+                if typing_is_secret() {
+                    return Err("I never type into password fields.".into());
+                }
+                app.set_flag("AXFrontmost", true);
+                sleep(Duration::from_millis(60));
+                type_text(pid, text)
             }
             Action::Click { id } => {
                 let node = self.same(*id, seen)?;
                 let role = &seen.element(*id).expect("checked by same").role;
                 let actions = node.actions();
+                // Apps that draw themselves often light the button up and then do
+                // nothing. They need a real click.
+                let place = as_rect(&node.get("AXPosition"), &node.get("AXSize")).filter(|r| seen.picture.is_some() && r.size.width > 3. && r.size.height > 3.);
+                if let Some(r) = place {
+                    app.set_flag("AXFrontmost", true);
+                    sleep(Duration::from_millis(60));
+                    if self.watch.touched() {
+                        return Err("You took over before I clicked.".into());
+                    }
+                    let done = point_and(pid, (r.origin.x + r.size.width / 2., r.origin.y + r.size.height / 2.), None, 1);
+                    self.watch.moved();
+                    sleep(Duration::from_millis(350));
+                    return done;
+                }
                 let done = if matches!(role.as_str(), "row" | "cell") && node.set_flag("AXSelected", true) {
                     true
                 } else if matches!(role.as_str(), "field" | "text area") {
@@ -457,6 +565,25 @@ impl Desktop for MacDesktop {
                 let (mods, key) = parse_keys(keys).ok_or("I don't know those keys.")?;
                 app.set_flag("AXFrontmost", true);
                 sleep(Duration::from_millis(60));
+                if seen.panel.is_some() {
+                    if self.watch.touched() {
+                        return Err("You took over before I pressed it.".into());
+                    }
+                    sleep(Duration::from_millis(150));
+                    let all = mods == ["cmd"] && key == "a" && seen.panel == Some(berkelium_core::Panel::Open);
+                    let first = self.folder.as_deref().filter(|_| all).and_then(first_file);
+                    let done = as_keyboard(|| {
+                        // In columns the folder itself is still the one chosen,
+                        // so go to a file inside it before choosing them all.
+                        if let Some(f) = &first {
+                            go_to(&app, pid, f)?;
+                            sleep(Duration::from_millis(500));
+                        }
+                        press(pid, &mods, &key)
+                    });
+                    self.watch.moved();
+                    return done;
+                }
                 press(pid, &mods, &key)
             }
             Action::ChooseMenu { path } => {
@@ -486,7 +613,10 @@ impl Desktop for MacDesktop {
         }
     }
 
-    fn place(&self, action: &Action, _: &Screen) -> Option<[f64; 4]> {
+    fn place(&self, action: &Action, seen: &Screen) -> Option<[f64; 4]> {
+        if let Action::ClickSeen { spot, .. } | Action::DragSeen { spot, .. } = action {
+            return Some(seen.picture.as_ref()?.on_screen(*spot));
+        }
         if let Action::Click { id } = action {
             if let Some(s) = self.sight(*id) {
                 return Some([s.x, s.y, s.w, s.h]);
@@ -499,6 +629,10 @@ impl Desktop for MacDesktop {
         };
         let r = as_rect(&node.get("AXPosition"), &node.get("AXSize"))?;
         Some([r.origin.x, r.origin.y, r.size.width, r.size.height])
+    }
+
+    fn menu_items(&mut self) -> Vec<Vec<String>> {
+        self.pid.map(|p| menu_items(&Node::app(p))).unwrap_or_default()
     }
 
     fn taken_over(&mut self) -> bool {
@@ -517,7 +651,7 @@ impl Desktop for MacDesktop {
             let until = Instant::now() + Duration::from_millis(2500);
             while Instant::now() < until {
                 sleep(Duration::from_millis(100));
-                match Node::focused_app().filter(|p| !ours(*p)) {
+                match in_front() {
                     Some(p) if Some(p) != self.pid => {
                         self.pid = Some(p);
                         sleep(Duration::from_millis(300));
@@ -812,6 +946,126 @@ fn running(pid: i32) -> Option<(String, String)> {
 /// Berkelium Dive's own window belongs to the process that started this one.
 fn ours(pid: i32) -> bool {
     pid == std::process::id() as i32 || pid == std::os::unix::process::parent_id() as i32
+}
+
+/// Everything in an app's menus that can be chosen now, one level of submenu deep.
+fn menu_items(app: &Node) -> Vec<Vec<String>> {
+    let Some(bar) = app.node("AXMenuBar") else { return vec![] };
+    let inside = |n: &Node| -> Vec<(Node, String)> {
+        n.nodes("AXChildren").into_iter().flat_map(|m| m.nodes("AXChildren")).map(|i| { let t = i.text("AXTitle"); (i, t) }).filter(|(_, t)| !t.is_empty()).collect()
+    };
+    let until = Instant::now() + Duration::from_millis(1500);
+    let mut out = vec![];
+    for menu in bar.nodes("AXChildren").iter().skip(1) {
+        let name = menu.text("AXTitle");
+        for (item, title) in inside(menu) {
+            if Instant::now() > until {
+                return out;
+            }
+            let more = inside(&item);
+            if more.is_empty() {
+                if item.flag("AXEnabled") != Some(false) {
+                    out.push(vec![name.clone(), title]);
+                }
+            } else {
+                out.extend(more.into_iter().filter(|(n, _)| n.flag("AXEnabled") != Some(false)).map(|(_, t)| vec![name.clone(), title.clone(), t]));
+            }
+        }
+    }
+    out
+}
+
+/// Uses the "Go to the folder" box that every macOS file dialog has.
+fn go_to(app: &Node, pid: i32, path: &str) -> Result<(), String> {
+    press(pid, &["cmd", "shift"], "g")?;
+    sleep(Duration::from_millis(700));
+    if typing_is_secret() {
+        return Err("I never type into password fields.".into());
+    }
+    press(pid, &["cmd"], "a")?;
+    type_text(pid, path)?;
+    sleep(Duration::from_millis(600));
+    // It looks the path up as it is typed, and ignores Return until then.
+    let waiting = || app.node("AXFocusedUIElement").is_some_and(|f| f.text("AXValue").trim_end_matches('/') == path.trim_end_matches('/'));
+    for _ in 0..8 {
+        press(pid, &[], "return")?;
+        sleep(Duration::from_millis(500));
+        if !waiting() {
+            return Ok(());
+        }
+    }
+    press(pid, &[], "escape")?;
+    Err(format!("There is nothing at {path}."))
+}
+
+/// The first file in a folder, by name, leaving out hidden ones.
+fn first_file(folder: &str) -> Option<String> {
+    let folder = match folder.strip_prefix('~') {
+        Some(rest) => format!("{}{rest}", std::env::var("HOME").ok()?),
+        None => folder.to_string(),
+    };
+    let mut all: Vec<String> = std::fs::read_dir(folder).ok()?.flatten().filter(|e| !e.file_name().to_string_lossy().starts_with('.') && e.path().is_file()).map(|e| e.path().to_string_lossy().into_owned()).collect();
+    all.sort();
+    all.into_iter().next()
+}
+
+/// Whether this window, or a sheet on it, is macOS's own file dialog.
+fn panel_of(window: &Node) -> Option<berkelium_core::Panel> {
+    let kind = |n: &Node| match n.text("AXIdentifier").as_str() {
+        "open-panel" => Some(berkelium_core::Panel::Open),
+        "save-panel" => Some(berkelium_core::Panel::Save),
+        _ => None,
+    };
+    kind(window).or_else(|| window.nodes("AXChildren").iter().filter(|c| c.text("AXRole") == "AXSheet").find_map(kind))
+}
+
+/// The app in front, unless it is this one. The system's note of which app has
+/// the keyboard can lag behind for apps that draw their own windows, so it
+/// counts only if that app is also the active one.
+pub(crate) fn in_front() -> Option<i32> {
+    let active = |pid: i32| NSRunningApplication::runningApplicationWithProcessIdentifier(pid).is_some_and(|a| a.isActive());
+    let said = Node::focused_app();
+    if let Some(pid) = said.filter(|p| active(*p)) {
+        return (!ours(pid)).then_some(pid);
+    }
+    owners().into_iter().find(|p| active(*p)).or(said).filter(|p| !ours(*p))
+}
+
+/// Every app with a window on screen, front first.
+fn owners() -> Vec<i32> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_graphics::window::*;
+    let Some(list) = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID) else { return vec![] };
+    let mut out: Vec<i32> = list.iter().filter_map(|w| {
+        let d: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(*w as _) };
+        d.find(unsafe { CFString::wrap_under_get_rule(kCGWindowOwnerPID) }).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_i32())
+    }).collect();
+    let mut had = std::collections::HashSet::new();
+    out.retain(|p| had.insert(*p));
+    out
+}
+
+/// The app whose window is on top at this place.
+pub(crate) fn owner_at(x: f64, y: f64) -> Option<i32> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_graphics::window::*;
+    let list = copy_window_info(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID)?;
+    list.iter().find_map(|w| {
+        let d: CFDictionary<CFString, CFType> = unsafe { CFDictionary::wrap_under_get_rule(*w as _) };
+        let get = |k| d.find(unsafe { CFString::wrap_under_get_rule(k) });
+        let number = |k| get(k).and_then(|v| v.downcast::<CFNumber>()).and_then(|n| n.to_f64());
+        let bounds = get(unsafe { kCGWindowBounds })?;
+        let bounds: CFDictionary = unsafe { CFDictionary::wrap_under_get_rule(bounds.as_CFTypeRef() as _) };
+        let r = CGRect::from_dict_representation(&bounds)?;
+        let inside = x >= r.origin.x && y >= r.origin.y && x < r.origin.x + r.size.width && y < r.origin.y + r.size.height;
+        // The system keeps see-through windows over the whole screen.
+        let system = get(unsafe { kCGWindowOwnerName }).and_then(|v| v.downcast::<CFString>()).is_some_and(|n| ["Window Server", "Dock"].contains(&n.to_string().as_str()));
+        (inside && !system && number(unsafe { kCGWindowAlpha }).unwrap_or(1.) > 0.05).then(|| number(unsafe { kCGWindowOwnerPID }).map(|p| p as i32)).flatten()
+    })
 }
 
 fn front_window() -> Option<i32> {

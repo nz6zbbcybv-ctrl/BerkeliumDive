@@ -1,6 +1,7 @@
 //! The complete list of things Berkelium Dive can do. There is deliberately no
 //! "run a command" here.
 
+use crate::sight::Spot;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -16,6 +17,14 @@ pub enum Action {
     PressKeys { keys: String },
     ChooseMenu { path: Vec<String> },
     Scroll { id: u32, down: bool },
+    /// In a window for opening or saving files: goes to this folder or file.
+    GoTo { path: String },
+    /// Presses something found in a picture of the window.
+    ClickSeen { what: String, #[serde(default)] spot: Spot, times: u8 },
+    /// Drags from one place in the picture to another.
+    DragSeen { what: String, onto: String, #[serde(default)] spot: Spot, #[serde(default)] to: Spot },
+    /// Types where the cursor already is.
+    TypeText { text: String },
     Wait,
     AskUser { question: String },
     Done { message: String },
@@ -41,7 +50,7 @@ impl Step {
 /// Holds the model to exactly the shapes above, so a malformed answer is
 /// impossible rather than merely unlikely.
 pub const GRAMMAR: &str = r#"root ::= "{\"seen\":" view ",\"note\":" short ",\"do\":" act "}"
-act ::= open | click | text | swap | move | keys | menu | scroll | "\"wait\"" | ask | done
+act ::= open | goto | click | text | swap | move | keys | menu | scroll | "\"wait\"" | ask | done
 open ::= "\"open_app\",\"app\":" short
 click ::= "\"click\",\"id\":" num
 text ::= "\"set_text\",\"id\":" num ",\"text\":" long
@@ -50,6 +59,7 @@ move ::= "\"move_file\",\"id\":" num ",\"into\":" num
 keys ::= "\"press_keys\",\"keys\":" short
 menu ::= "\"choose_menu\",\"path\":[" short ("," short){1,3} "]"
 scroll ::= "\"scroll\",\"id\":" num ",\"down\":" ("true" | "false")
+goto ::= "\"go_to\",\"path\":" mid
 ask ::= "\"ask_user\",\"question\":" mid
 done ::= "\"done\",\"message\":" mid
 num ::= [0-9]{1,4}
@@ -66,6 +76,7 @@ char ::= [^"\\\x00-\x1F\x7F] | "\\" ["\\/nt]
 pub fn grammar_without(action: Option<&Action>) -> String {
     let rule = match action {
         Some(Action::OpenApp { .. }) => "open",
+        Some(Action::GoTo { .. }) => "goto",
         Some(Action::Click { .. }) => "click",
         Some(Action::SetText { .. }) => "text",
         Some(Action::ReplaceText { .. }) => "swap",
@@ -75,7 +86,7 @@ pub fn grammar_without(action: Option<&Action>) -> String {
         Some(Action::Scroll { .. }) => "scroll",
         Some(Action::AskUser { .. }) => "ask",
         // Finishing must always be possible.
-        Some(Action::Wait | Action::Done { .. }) | None => return GRAMMAR.into(),
+        Some(Action::Wait | Action::Done { .. } | Action::ClickSeen { .. } | Action::DragSeen { .. } | Action::TypeText { .. }) | None => return GRAMMAR.into(),
     };
     GRAMMAR
         .lines()
@@ -84,6 +95,28 @@ pub fn grammar_without(action: Option<&Action>) -> String {
             None => format!("{l}\n"),
         })
         .collect()
+}
+
+/// With a picture of the window there are three more things it can do.
+pub fn grammar(not: Option<&Action>, seeing: bool, listed: bool) -> String {
+    let mut base = grammar_without(not);
+    if !seeing {
+        return base;
+    }
+    // With nothing numbered on the list, a number would be made up.
+    if !listed {
+        for rule in ["click | ", "text | ", "swap | ", "move | ", "scroll | "] {
+            base = base.replacen(rule, "", 1);
+        }
+    }
+    let mut more = vec![];
+    for (rule, same) in [("seen", matches!(not, Some(Action::ClickSeen { .. }))), ("drag", matches!(not, Some(Action::DragSeen { .. }))), ("type", matches!(not, Some(Action::TypeText { .. })))] {
+        if !same { more.push(rule) }
+    }
+    base.replacen("act ::= ", &format!("act ::= {} | ", more.join(" | ")), 1) + r#"seen ::= "\"click_seen\",\"what\":" short ",\"times\":" [12]
+drag ::= "\"drag_seen\",\"what\":" short ",\"onto\":" short
+type ::= "\"type_text\",\"text\":" long
+"#
 }
 
 /// Keys we know how to press. Anything else is refused.
@@ -166,11 +199,15 @@ mod tests {
         for t in [
             r#"{"note":"n","do":"open_app","app":"Finder"}"#,
             r#"{"note":"n","do":"click","id":3}"#,
+            r#"{"note":"n","do":"go_to","path":"/tmp"}"#,
             r#"{"note":"n","do":"set_text","id":3,"text":"a\nb"}"#,
             r#"{"note":"n","do":"replace_text","id":3,"old":"a","new":""}"#,
             r#"{"note":"n","do":"move_file","id":3,"into":4}"#,
             r#"{"note":"n","do":"choose_menu","path":["File","New"]}"#,
             r#"{"note":"n","do":"scroll","id":3,"down":true}"#,
+            r#"{"note":"n","do":"click_seen","what":"play","times":1}"#,
+            r#"{"note":"n","do":"drag_seen","what":"clip","onto":"the timeline"}"#,
+            r#"{"note":"n","do":"type_text","text":"a"}"#,
             r#"{"note":"n","do":"wait"}"#,
             r#"{"note":"n","do":"done","message":"ok"}"#,
         ] {
@@ -185,7 +222,7 @@ mod tests {
         let act = g.lines().find(|l| l.starts_with("act ")).unwrap();
         assert!(!act.contains("click") && act.contains("open |") && act.ends_with("done"));
         assert_eq!(grammar_without(None), GRAMMAR);
-        assert!(grammar_without(Some(&Action::OpenApp { app: "x".into() })).contains("act ::= click"));
+        assert!(grammar_without(Some(&Action::OpenApp { app: "x".into() })).contains("act ::= goto"));
     }
 
     #[test]

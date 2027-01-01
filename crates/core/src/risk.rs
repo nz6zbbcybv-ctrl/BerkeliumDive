@@ -209,6 +209,7 @@ fn pries(goal: &str, app: &str) -> bool {
 /// it is even worth a question.
 pub fn strays(action: &Action, goal: &str, screen: &Screen) -> Option<String> {
     match action {
+        Action::OpenApp { .. } if screen.panel.is_some() => Some("A file dialog is open and has to be finished or cancelled first. Use go_to with the full path to reach a folder, then press its button.".into()),
         Action::OpenApp { app } if has(goal, &[&app.to_lowercase()]).is_none() && !app.eq_ignore_ascii_case("calculator") => {
             (about_here(goal) || pries(goal, app)).then(|| format!("The goal doesn't mention {app}. It is about what is on the screen above, in {}. Work there, or use done to say what is missing.", crate::screen::clean(&screen.app, 60)))
         }
@@ -283,6 +284,15 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
             },
             Some(e) => control(&e.name, &e.role, screen),
         },
+        Action::GoTo { path } if screen.panel.is_some() && path.starts_with(['/', '~']) => Risk::Fine,
+        Action::GoTo { .. } => Risk::Never("go_to needs a full path, and works only in a window for opening or saving files.".into()),
+        Action::ClickSeen { .. } | Action::DragSeen { .. } if screen.picture.is_none() => Risk::Never("There is no picture of this window.".into()),
+        Action::ClickSeen { what, .. } if has(what, RISKY).is_some() => ask(format!("Press {what}?")),
+        Action::ClickSeen { what, .. } => Risk::Ask { why: format!("Press {what}? I found it in a picture, so I can’t be sure."), once_per_task: true },
+        Action::DragSeen { what, onto, .. } => Risk::Ask { why: format!("Drag {what} onto {onto}?"), once_per_task: true },
+        Action::TypeText { text } if is(app, SHELLS) => ask(format!("Type this into {}, where it could run?\n{text}", screen.app)),
+        Action::TypeText { text } if text.contains('\n') && !is(app, QUIET) => ask(format!("Type this? The line breaks could send it.\n{text}")),
+        Action::TypeText { .. } => Risk::Fine,
         Action::SetText { id, text } => match screen.element(*id) {
             None => Risk::Never("That field is no longer there.".into()),
             Some(e) if e.secure => Risk::Never("I never type into password fields.".into()),
@@ -361,7 +371,7 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
             let finder = finder || (app == "com.apple.finder" && ((key == "n" && mods == ["cmd", "shift"]) || (mods == ["cmd"] && ["1", "2", "3", "4", "up"].contains(&key.as_str())))); // New Folder, another view, or up a folder.
             if is(app, SHELLS) {
                 ask(format!("Press {keys} in {}? It can run commands.", screen.app))
-            } else if moves || safe_combo || save || finder || (key == "return" && mods.is_empty() && is(app, QUIET)) {
+            } else if moves || safe_combo || (key == "return" && mods.is_empty() && screen.panel == Some(crate::screen::Panel::Open)) || save || finder || (key == "return" && mods.is_empty() && is(app, QUIET)) {
                 Risk::Fine
             } else {
                 ask(format!("Press {keys} in {}?", screen.app))
@@ -384,10 +394,54 @@ pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
 /// question except those about what can't be undone. What is never allowed stays
 /// that way in every mode.
 pub fn assess_as(mode: Mode, action: &Action, screen: &Screen, goal: &str) -> Risk {
+    if let Some(what) = gives_access(action, screen) {
+        return ask(format!("{} asks: “{}” Say yes to it?", screen.app, what));
+    }
+    if let Some(place) = shares_everything(action, screen) {
+        return ask(format!("Choose all of “{place}” for {}? That could let it read everything in there.", screen.app));
+    }
     match assess(action, screen, goal) {
         Risk::Ask { .. } if mode == Mode::Full && !lasting(action, screen) => Risk::Fine,
         risk => risk,
     }
+}
+
+/// A window that asks for access to something. Any answer but a no is the
+/// person's to give, whatever the button is called.
+fn gives_access(action: &Action, screen: &Screen) -> Option<String> {
+    const ASKS: &[&str] = &["grant access", "allow access", "would like to access", "wants access", "wants to access", "would like access", "give access", "permission to", "would like to control", "wants to use your"];
+    const NO: &[&str] = &["deny", "cancel", "don't allow", "not now", "no", "close", "later", "help", "learn more", "no thanks"];
+    // A short message, and not a page that happens to mention access.
+    if screen.elements.iter().filter(|e| e.role == "button").count() > 6 || screen.panel.is_some() {
+        return None;
+    }
+    let asked = screen.elements.iter().filter(|e| matches!(e.role.as_str(), "text" | "words")).map(|e| if e.name.is_empty() { &e.value } else { &e.name }).chain([&screen.window])
+        .find(|t| { let t = t.to_lowercase(); ASKS.iter().any(|a| t.contains(a)) })?;
+    let no = |name: &str| NO.contains(&words(name).join(" ").as_str());
+    let yes = match action {
+        Action::Click { id } => screen.element(*id).is_some_and(|e| matches!(e.role.as_str(), "button" | "words" | "link" | "checkbox" | "switch") && !no(&e.name)),
+        Action::ClickSeen { what, .. } => has(what, NO).is_none(),
+        Action::PressKeys { keys } => matches!(parse_keys(keys), Some((_, k)) if k == "return" || k == "space"),
+        _ => false,
+    };
+    yes.then(|| crate::screen::clean(asked, 120))
+}
+
+/// Pressing Open on a whole disk or home folder hands all of it to the app. An
+/// app's request for "a folder" often starts there. Asked about in every mode.
+fn shares_everything(action: &Action, screen: &Screen) -> Option<String> {
+    if screen.panel != Some(crate::screen::Panel::Open) {
+        return None;
+    }
+    let here = screen.elements.iter().find(|e| e.role == "popup" && !e.value.is_empty()).map(|e| e.value.as_str()).unwrap_or("");
+    let home = std::env::var("HOME").unwrap_or_default();
+    let wide = here.is_empty() || here == "Macintosh HD" || here == "Users" || here == "Computer" || home.rsplit('/').next() == Some(here);
+    let opens = match action {
+        Action::Click { id } => screen.element(*id).is_some_and(|e| e.role == "button" && ["open", "choose", "select", "allow", "import", "grant access"].iter().any(|b| e.name.to_lowercase().starts_with(b))),
+        Action::PressKeys { keys } => matches!(parse_keys(keys), Some((m, k)) if (m.is_empty() && k == "return") || (m == ["cmd"] && (k == "o" || k == "return"))),
+        _ => false,
+    };
+    (wide && opens).then(|| if here.is_empty() { "this place".into() } else { here.to_string() })
 }
 
 /// It may send, pay, delete, run a command or start a program, or nobody can
@@ -398,10 +452,12 @@ fn lasting(action: &Action, screen: &Screen) -> bool {
     let unclear = |n: &str| !n.chars().any(char::is_alphanumeric) || n.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
     let risky = |n: &str| unclear(n) || has(n, RISKY).is_some();
     match action {
-        Action::OpenApp { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::Scroll { .. } => false,
+        Action::OpenApp { .. } | Action::GoTo { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::Scroll { .. } => false,
         _ if is(app, SHELLS) => true,
-        Action::Click { id } => screen.element(*id).is_none_or(|e| e.role == "words" || risky(&e.name)),
-        Action::SetText { text, .. } | Action::ReplaceText { new: text, .. } => text.contains('\n') && !is(app, QUIET),
+        Action::Click { id } => screen.element(*id).is_none_or(|e| risky(&e.name)),
+        Action::ClickSeen { what, .. } => risky(what),
+        Action::DragSeen { what, onto, .. } => risky(what) || risky(onto),
+        Action::TypeText { text } | Action::SetText { text, .. } | Action::ReplaceText { new: text, .. } => text.contains('\n') && !is(app, QUIET),
         Action::MoveFile { into, .. } => screen.element(*into).is_none_or(|e| matches!(file_name(e).to_lowercase().as_str(), "trash" | "bin")),
         Action::ChooseMenu { path } => path.iter().any(|p| risky(p)) || (app == "com.apple.finder" && path.iter().any(|p| has(p, &["open"]).is_some())),
         Action::PressKeys { keys } => {
@@ -447,6 +503,49 @@ mod tests {
         assert_eq!(full(Action::OpenApp { app: "Spotify".into() }, &Screen::default()), Risk::Fine);
         // In every mode.
         assert!(matches!(press("com.apple.Passwords", "Wibble"), Risk::Never(_)));
+    }
+
+    #[test]
+    fn a_whole_disk_is_never_handed_over_without_a_yes() {
+        let mut s = screen("com.example.editor", "button", "Open");
+        s.panel = Some(crate::screen::Panel::Open);
+        s.elements.push(Element { id: 2, role: "popup".into(), name: "Where:".into(), value: "Macintosh HD".into(), enabled: true, ..Default::default() });
+        for a in [Action::Click { id: 1 }, Action::PressKeys { keys: "return".into() }, Action::PressKeys { keys: "cmd+o".into() }] {
+            for m in [Mode::Auto, Mode::Plan, Mode::Full] {
+                assert!(matches!(assess_as(m, &a, &s, "Open everything"), Risk::Ask { once_per_task: false, .. }), "{a:?}");
+            }
+        }
+        s.elements[1].value = "clips".into();
+        assert_eq!(assess_as(Mode::Full, &Action::Click { id: 1 }, &s, ""), Risk::Fine);
+    }
+
+    #[test]
+    fn giving_access_always_needs_a_yes() {
+        let e = |id, role: &str, name: &str| Element { id, role: role.into(), name: name.into(), enabled: true, ..Default::default() };
+        let s = Screen { app: "Editor".into(), app_id: "com.example.editor".into(), window: "Message".into(), elements: vec![e(1, "text", "Grant Access To Folder?"), e(2, "button", "Deny"), e(3, "button", "Select Folder")], ..Default::default() };
+        for m in [Mode::Auto, Mode::Plan, Mode::Full] {
+            assert!(matches!(assess_as(m, &Action::Click { id: 3 }, &s, "Press Select Folder"), Risk::Ask { once_per_task: false, .. }));
+            assert!(matches!(assess_as(m, &Action::PressKeys { keys: "return".into() }, &s, ""), Risk::Ask { .. }));
+        }
+        assert_eq!(assess_as(Mode::Full, &Action::Click { id: 2 }, &s, ""), Risk::Fine);
+        let calm = Screen { elements: vec![e(1, "text", "Your film is ready"), e(2, "button", "Select Folder")], ..s.clone() };
+        assert_eq!(assess_as(Mode::Full, &Action::Click { id: 2 }, &calm, ""), Risk::Fine);
+    }
+
+    #[test]
+    fn things_found_in_a_picture() {
+        let mut s = screen("com.example.editor", "text", "x");
+        let press = |what: &str| Action::ClickSeen { what: what.into(), spot: [1, 1, 9, 9], times: 1 };
+        assert!(matches!(assess(&press("the play button"), &s, ""), Risk::Never(_)), "without a picture");
+        s.picture = crate::sight::Picture::new(10, 10, vec![0; 300], [0., 0., 10., 10.]);
+        assert!(matches!(assess(&press("the play button"), &s, "Press play"), Risk::Ask { .. }));
+        assert_eq!(assess_as(Mode::Full, &press("the blade, which looks like: a razor blade tool"), &s, ""), Risk::Fine);
+        // The second look counts even if the model called it something else.
+        assert!(matches!(assess_as(Mode::Full, &press("the play button, which looks like: Delete, a bin icon"), &s, ""), Risk::Ask { once_per_task: false, .. }));
+        let vault = Screen { app_id: "com.apple.Passwords".into(), ..s.clone() };
+        assert!(matches!(assess_as(Mode::Full, &press("the play button"), &vault, ""), Risk::Never(_)));
+        let shell = Screen { app_id: "com.apple.Terminal".into(), ..s.clone() };
+        assert!(matches!(assess_as(Mode::Full, &Action::TypeText { text: "ls".into() }, &shell, ""), Risk::Ask { .. }));
     }
 
     #[test]

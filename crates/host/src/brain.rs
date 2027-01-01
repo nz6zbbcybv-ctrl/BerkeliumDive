@@ -1,5 +1,6 @@
-use berkelium_core::action::grammar_without;
-use berkelium_core::{Action, Planner};
+use base64::Engine;
+use berkelium_core::action::grammar;
+use berkelium_core::{Action, Picture, Planner};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -17,6 +18,8 @@ pub struct Brain {
     wire: Wire,
     /// The last answer worked out before it was asked for, and its question.
     early: Option<(String, String)>,
+    picture: Option<serde_json::Value>,
+    listed: bool,
     pub steps: Vec<u64>,
 }
 
@@ -61,14 +64,14 @@ struct Reply {
 
 impl Brain {
     pub fn new(model: PathBuf) -> Self {
-        Brain { model, running: None, wire: Wire::default(), early: None, steps: vec![] }
+        Brain { model, running: None, wire: Wire::default(), early: None, picture: None, listed: true, steps: vec![] }
     }
     pub fn wire(&self) -> Wire {
         self.wire.clone()
     }
     /// Reads the start of the next request now, so the answer comes sooner.
     pub fn read_ahead(&mut self, system: &str, user: &str) {
-        let _ = self.ask(system, user, &grammar_without(None), 0);
+        let _ = self.ask(system, user, &grammar(None, false, true), 0);
     }
     /// Works out the first step while the person is still asking. It is only
     /// kept: nothing happens until the same question is really asked, about a
@@ -78,7 +81,7 @@ impl Brain {
             return;
         }
         self.early = None;
-        if let Ok(Reply { text: Some(text), .. }) = self.ask(system, user, &grammar_without(None), 700) {
+        if let Ok(Reply { text: Some(text), .. }) = self.ask(system, user, &grammar(None, false, true), 700) {
             self.early = Some((user.into(), text));
         }
     }
@@ -107,9 +110,10 @@ impl Brain {
     fn start(&mut self) -> Result<(), String> {
         let mut child = Command::new(crate::helper("berkelium-brain"))
             .arg(&self.model)
+            .args(crate::models::vision_for(&self.model))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(if std::env::var_os("SHOW").is_some() { Stdio::inherit() } else { Stdio::null() })
             .spawn()
             .map_err(|e| format!("The model could not start: {e}"))?;
         let input = child.stdin.take().expect("piped");
@@ -142,13 +146,20 @@ impl Drop for Brain {
 
 impl Planner for Brain {
     fn plan(&mut self, system: &str, user: &str, not: Option<&Action>) -> Result<String, String> {
-        if let Some((_, text)) = self.early.take().filter(|e| not.is_none() && e.0 == user) {
+        if let Some((_, text)) = self.early.take().filter(|e| not.is_none() && self.picture.is_none() && e.0 == user) {
             self.steps.push(0);
             return Ok(text);
         }
-        let reply = self.ask(system, user, &grammar_without(not), 700)?;
+        let reply = self.ask(system, user, &grammar(not, self.picture.is_some(), self.listed), 700)?;
         self.steps.push(reply.millis);
         reply.text.ok_or_else(|| reply.error.unwrap_or_default())
+    }
+    fn show(&mut self, picture: Option<&Picture>, listed: bool) {
+        self.listed = listed;
+        // A model that can't see is only ever given the words.
+        self.picture = picture.filter(|_| crate::models::vision_for(&self.model).is_some()).map(|p| {
+            serde_json::json!({ "w": p.w, "h": p.h, "rgb": base64::engine::general_purpose::STANDARD.encode(p.rgb.as_slice()) })
+        });
     }
     fn write(&mut self, system: &str, user: &str, grammar: &str) -> Result<String, String> {
         let reply = self.ask(system, user, grammar, 400)?;
@@ -163,7 +174,7 @@ impl Brain {
             return Err("Stopped.".into());
         }
         let r = self.running.as_mut().expect("just loaded");
-        let request = serde_json::json!({ "system": system, "user": user, "grammar": grammar, "max_tokens": max_tokens });
+        let request = serde_json::json!({ "system": system, "user": user, "grammar": grammar, "max_tokens": max_tokens, "picture": self.picture });
         let reply = self.wire.send(&request.to_string()).ok().and_then(|_| r.output.recv().ok());
         let Some(line) = reply else {
             self.unload();

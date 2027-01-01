@@ -2,7 +2,8 @@
 // their own controls. The picture stays in memory, is never written anywhere,
 // and is gone when this program ends a moment later. The caller has already cut
 // it off from the internet.
-//   berkelium-eyes PID     prints [{"text":…,"x":…,"y":…,"w":…,"h":…}] in screen points
+//   berkelium-eyes PID     prints {"words":[{"text":…,"x":…,"y":…,"w":…,"h":…}],
+//                          "w":…,"h":…,"rgb":…,"at":[x,y,w,h]} in screen points
 import AppKit
 import ScreenCaptureKit
 import Vision
@@ -12,10 +13,24 @@ guard CommandLine.arguments.count == 2, let pid = Int32(CommandLine.arguments[1]
 guard CGPreflightScreenCaptureAccess() else { fail("Screen recording is not allowed.") }
 
 struct Words: Encodable { let text: String; let x, y, w, h: Double }
+struct Answer: Encodable { let words: [Words]; let w, h: Int; let rgb: String; let at: [Double] }
+
+/// The picture at a size a local model can look at, three bytes a pixel.
+func small(_ p: CGImage, most: Int = 1600) -> (Int, Int, Data)? {
+    let f = min(1, Double(most) / Double(max(p.width, p.height))), w = max(1, Int(Double(p.width) * f)), h = max(1, Int(Double(p.height) * f))
+    var four = [UInt8](repeating: 0, count: w * h * 4)
+    guard let c = CGContext(data: &four, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+    c.interpolationQuality = .high
+    c.draw(p, in: CGRect(x: 0, y: 0, width: w, height: h))
+    var three = Data(count: w * h * 3)
+    three.withUnsafeMutableBytes { out in for i in 0..<(w * h) { out[i * 3] = four[i * 4]; out[i * 3 + 1] = four[i * 4 + 1]; out[i * 3 + 2] = four[i * 4 + 2] } }
+    return (w, h, three)
+}
 
 // The front window comes first in the system's own list.
 let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-let mine = list.first { ($0["kCGWindowOwnerPID"] as? Int32) == pid && ($0["kCGWindowLayer"] as? Int) == 0 && (($0["kCGWindowBounds"] as? [String: Double])?["Height"] ?? 0) > 60 }
+let mine = list.first { ($0["kCGWindowOwnerPID"] as? Int32) == pid && (0...101).contains($0["kCGWindowLayer"] as? Int ?? -1) && // Some apps keep dialogs and menus above the rest.
+    (($0["kCGWindowBounds"] as? [String: Double])?["Height"] ?? 0) > 60 }
 guard let number = mine?["kCGWindowNumber"] as? UInt32 else { fail("No window to read.") }
 
 Task {
@@ -25,7 +40,9 @@ Task {
         // Only this window: whatever overlaps it is not in the picture.
         let filter = SCContentFilter(desktopIndependentWindow: window)
         let setup = SCStreamConfiguration()
-        let scale = min(2, 2600 / max(window.frame.width, 1))
+        // Never more pixels than the screen has: macOS would leave the rest
+        // blank, and every place in the picture would be wrong.
+        let scale = min(CGFloat(filter.pointPixelScale), 2600 / max(window.frame.width, 1))
         setup.width = Int(window.frame.width * scale)
         setup.height = Int(window.frame.height * scale)
         setup.showsCursor = false
@@ -41,7 +58,8 @@ Task {
             let b = r.boundingBox // From the bottom left, as fractions.
             return Words(text: best.string, x: f.minX + b.minX * f.width, y: f.minY + (1 - b.maxY) * f.height, w: b.width * f.width, h: b.height * f.height)
         }
-        FileHandle.standardOutput.write(try JSONEncoder().encode(words))
+        guard let (w, h, rgb) = small(picture) else { fail("No room for the picture.") }
+        FileHandle.standardOutput.write(try JSONEncoder().encode(Answer(words: words, w: w, h: h, rgb: rgb.base64EncodedString(), at: [f.minX, f.minY, f.width, f.height])))
         exit(0)
     } catch { fail(error.localizedDescription) }
 }

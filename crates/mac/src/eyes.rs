@@ -3,7 +3,8 @@
 //! reads it with Apple's on-device reader and ends. It inherits our network
 //! lock, and only words and places come back.
 
-use berkelium_core::{risk, Element, Screen};
+use base64::Engine;
+use berkelium_core::{risk, Element, Picture, Screen};
 use serde::Deserialize;
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -11,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 static ON: AtomicBool = AtomicBool::new(false);
-const LIMIT: Duration = Duration::from_secs(5);
+/// The first time after starting up, macOS has to get its text reader ready.
+const LIMIT: Duration = Duration::from_secs(12);
 /// With this many named controls an app can be used without a picture.
 const ENOUGH: usize = 6;
 
@@ -22,6 +24,15 @@ pub struct Sight {
     pub y: f64,
     pub w: f64,
     pub h: f64,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    words: Vec<Sight>,
+    w: u32,
+    h: u32,
+    rgb: String,
+    at: [f64; 4],
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -38,16 +49,29 @@ pub fn allowed(prompt: bool) -> bool {
     unsafe { CGPreflightScreenCaptureAccess() || (prompt && CGRequestScreenCaptureAccess()) }
 }
 
-/// Never for password apps, a window with a password in it, or an app that
-/// already says enough about itself.
-pub fn wanted(screen: &Screen) -> bool {
-    let named = screen.elements.iter().filter(|e| e.role != "part" && !(e.name.is_empty() && e.value.is_empty())).count();
-    ON.load(Ordering::SeqCst) && named < ENOUGH && !risk::keeps_passwords(&screen.app_id) && !risk::is_quiet(&screen.app_id) && !screen.elements.iter().any(|e| e.secure) && allowed(false)
+/// Never for password apps, a window with a password in it, file dialogs, or
+/// Apple's everyday apps, which describe themselves.
+pub fn may(screen: &Screen) -> bool {
+    ON.load(Ordering::SeqCst) && screen.panel.is_none() && !risk::keeps_passwords(&screen.app_id) && !risk::is_quiet(&screen.app_id) && !screen.elements.iter().any(|e| e.secure) && allowed(false)
+}
+/// So little is named that a picture is plainly needed.
+pub fn silent(screen: &Screen) -> bool {
+    screen.elements.iter().filter(|e| e.role != "part" && !(e.name.is_empty() && e.value.is_empty())).count() < ENOUGH
+}
+/// Much of what can be read in the window is missing from what the app says.
+pub fn leaves_out(screen: &Screen, seen: &[Sight]) -> bool {
+    let plain = |t: &str| t.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    let told: Vec<String> = screen.elements.iter().flat_map(|e| [plain(&e.name), plain(&e.value)]).filter(|t| !t.is_empty()).collect();
+    let told = told.join("|");
+    let words: Vec<String> = seen.iter().map(|s| plain(&s.text)).filter(|t| t.len() > 2 && t.chars().any(char::is_alphabetic)).collect();
+    let missing = words.iter().filter(|w| !told.contains(w.as_str())).count();
+    missing >= 8 && missing * 3 > words.len()
 }
 
-pub fn read(pid: i32) -> Vec<Sight> {
-    let Some(helper) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("berkelium-eyes"))) else { return vec![] };
-    let Ok(mut child) = Command::new(helper).arg(pid.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return vec![] };
+/// The words in the window, and the picture itself.
+pub fn read(pid: i32) -> (Vec<Sight>, Option<Picture>) {
+    let Some(helper) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("berkelium-eyes"))) else { return (vec![], None) };
+    let Ok(mut child) = Command::new(helper).arg(pid.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return (vec![], None) };
     let mut out = child.stdout.take().expect("piped");
     let text = std::thread::spawn(move || { let mut s = String::new(); let _ = out.read_to_string(&mut s); s });
     let until = Instant::now() + LIMIT;
@@ -55,14 +79,17 @@ pub fn read(pid: i32) -> Vec<Sight> {
         if Instant::now() > until {
             let _ = child.kill();
             let _ = child.wait();
-            return vec![];
+            return (vec![], None);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut seen: Vec<Sight> = serde_json::from_str(&text.join().unwrap_or_default()).unwrap_or_default();
+    let Ok(answer) = serde_json::from_str::<Answer>(&text.join().unwrap_or_default()) else { return (vec![], None) };
+    let mut seen = answer.words;
+    let rgb = base64::engine::general_purpose::STANDARD.decode(answer.rgb).unwrap_or_default();
+    let picture = Picture::new(answer.w, answer.h, rgb, answer.at);
     seen.retain(|s| !s.text.trim().is_empty());
     seen.truncate(200);
-    seen
+    (seen, picture)
 }
 
 /// Adds them below the controls that do have names. Their role is one the
@@ -92,7 +119,18 @@ mod tests {
 
     #[test]
     fn off_until_turned_on() {
-        assert!(!wanted(&Screen { app_id: "com.example.game".into(), ..Default::default() }));
+        assert!(!may(&Screen { app_id: "com.example.game".into(), ..Default::default() }));
+    }
+
+    #[test]
+    fn notices_an_app_that_leaves_things_out() {
+        let e = |name: &str| Element { role: "text".into(), name: name.into(), ..Default::default() };
+        let words = ["Titles", "Generators", "Effects", "Cross Fade", "Filters", "Toolbox", "Index", "Mixer", "Metadata"];
+        let seen: Vec<Sight> = words.iter().map(|w| sight(w, 0.)).collect();
+        let mut s = Screen { elements: vec![e("Video 1")], ..Default::default() };
+        assert!(leaves_out(&s, &seen));
+        s.elements.extend(words.iter().map(|w| e(w)));
+        assert!(!leaves_out(&s, &seen));
     }
 
     #[test]

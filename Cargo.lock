@@ -12,9 +12,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "base64"
+version = "0.22.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
 name = "berkelium-brain"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "berkelium-lock",
  "llama-cpp-2",
  "serde",
@@ -34,6 +41,7 @@ dependencies = [
 name = "berkelium-host"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "berkelium-core",
  "berkelium-lock",
  "berkelium-mac",
@@ -54,6 +62,7 @@ dependencies = [
 name = "berkelium-mac"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "berkelium-core",
  "core-foundation",
  "core-graphics",

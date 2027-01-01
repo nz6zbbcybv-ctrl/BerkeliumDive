@@ -9,12 +9,46 @@ use std::time::{Duration, Instant};
 extern "C" {
     fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
 }
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+/// True while a password field has the keyboard, in any app, named or not.
+pub fn typing_is_secret() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
 
 const PAUSE: Duration = Duration::from_millis(8);
 
 fn source() -> Result<CGEventSource, String> {
     // A private source, so held modifier keys on the real keyboard don't mix in.
     CGEventSource::new(CGEventSourceStateID::Private).map_err(|_| "macOS refused a keyboard event.".into())
+}
+
+thread_local! {
+    /// Send keys the way a keyboard does, to whatever is in front. Needed where
+    /// a window on one app's behalf belongs to another program, such as file
+    /// dialogs. Off unless turned on for one action.
+    static REAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Runs `what` with keys sent as a keyboard would, only while `pid` is in front.
+pub fn as_keyboard<T>(what: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    REAL.with(|r| r.set(true));
+    let out = what();
+    REAL.with(|r| r.set(false));
+    out
+}
+fn post(e: &CGEvent, pid: i32) -> Result<(), String> {
+    if !REAL.with(|r| r.get()) {
+        e.post_to_pid(pid);
+        return Ok(());
+    }
+    if crate::desktop::in_front() != Some(pid) {
+        return Err("Another app came to the front.".into());
+    }
+    e.post(core_graphics::event::CGEventTapLocation::HID);
+    Ok(())
 }
 
 pub fn press(pid: i32, mods: &[&str], key: &str) -> Result<(), String> {
@@ -31,21 +65,47 @@ pub fn press(pid: i32, mods: &[&str], key: &str) -> Result<(), String> {
     for down in [true, false] {
         let e = CGEvent::new_keyboard_event(source()?, code, down).map_err(|_| "macOS refused a keyboard event.")?;
         e.set_flags(flags);
-        e.post_to_pid(pid);
+        post(&e, pid)?;
         std::thread::sleep(PAUSE);
     }
     Ok(())
 }
 
-/// Clicks a place in one app, without moving the person's pointer.
-pub fn click(pid: i32, x: f64, y: f64) -> Result<(), String> {
-    use core_graphics::event::{CGEventType, CGMouseButton};
-    for kind in [CGEventType::MouseMoved, CGEventType::LeftMouseDown, CGEventType::LeftMouseUp] {
-        let e = CGEvent::new_mouse_event(source()?, kind, CGPoint::new(x, y), CGMouseButton::Left).map_err(|_| "macOS refused a click.")?;
-        e.post_to_pid(pid);
+/// Clicks or drags with the real pointer, then puts it back. Apps that draw
+/// their own controls often ignore anything less.
+pub fn point_and(pid: i32, from: (f64, f64), to: Option<(f64, f64)>, times: u8) -> Result<(), String> {
+    use core_graphics::event::{CGEventTapLocation, CGEventType, CGMouseButton, EventField};
+    let home = pointer();
+    let send = |kind, at: (f64, f64), count: i64| -> Result<(), String> {
+        let e = CGEvent::new_mouse_event(source()?, kind, CGPoint::new(at.0, at.1), CGMouseButton::Left).map_err(|_| "macOS refused a click.")?;
+        e.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, count);
+        e.post(CGEventTapLocation::HID);
         std::thread::sleep(PAUSE * 4);
+        Ok(())
+    };
+    // Something of another app's in the way would get the click instead.
+    if crate::desktop::owner_at(from.0, from.1) != Some(pid) || to.is_some_and(|t| crate::desktop::owner_at(t.0, t.1) != Some(pid)) {
+        return Err("Another window is in front of that spot.".into());
     }
-    Ok(())
+    send(CGEventType::MouseMoved, from, 0)?;
+    std::thread::sleep(PAUSE * 8);
+    if let Some(to) = to {
+        send(CGEventType::LeftMouseDown, from, 1)?;
+        std::thread::sleep(PAUSE * 20);
+        for n in 1..=24 {
+            let f = n as f64 / 24.;
+            send(CGEventType::LeftMouseDragged, (from.0 + (to.0 - from.0) * f, from.1 + (to.1 - from.1) * f), 1)?;
+        }
+        std::thread::sleep(PAUSE * 25);
+        send(CGEventType::LeftMouseUp, to, 1)?;
+    } else {
+        for n in 1..=i64::from(times.clamp(1, 2)) {
+            send(CGEventType::LeftMouseDown, from, n)?;
+            send(CGEventType::LeftMouseUp, from, n)?;
+        }
+    }
+    std::thread::sleep(PAUSE * 6);
+    send(CGEventType::MouseMoved, (home.x, home.y), 0)
 }
 
 /// Types text as characters, so it works on any keyboard layout.
@@ -57,7 +117,7 @@ pub fn type_text(pid: i32, text: &str) -> Result<(), String> {
             let e = CGEvent::new_keyboard_event(source()?, 0, down).map_err(|_| "macOS refused a keyboard event.")?;
             e.set_flags(CGEventFlags::CGEventFlagNull);
             e.set_string(&s);
-            e.post_to_pid(pid);
+            post(&e, pid)?;
             std::thread::sleep(PAUSE);
         }
     }
@@ -87,6 +147,10 @@ pub struct Watch {
 impl Watch {
     pub fn start() -> Watch {
         Watch { since: Instant::now(), pointer: pointer() }
+    }
+    /// We moved the pointer ourselves. What came before doesn't count.
+    pub fn moved(&mut self) {
+        *self = Watch::start();
     }
     pub fn touched(&self) -> bool {
         let now = pointer();

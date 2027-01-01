@@ -8,6 +8,7 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
+use llama_cpp_2::mtmd::{mtmd_default_marker, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::data::LlamaTokenData;
 use llama_cpp_2::token::data_array::LlamaTokenDataArray;
@@ -22,6 +23,8 @@ use std::time::Instant;
 const CONTEXT: u32 = 12288;
 /// Stop is noticed between batches, so smaller is more responsive.
 const BATCH: usize = 512;
+/// A picture becomes up to this many tokens, which have to be read in one go.
+const PICTURE: u32 = 1120;
 
 #[derive(Deserialize)]
 struct Request {
@@ -29,6 +32,16 @@ struct Request {
     user: String,
     grammar: String,
     max_tokens: usize,
+    #[serde(default)]
+    picture: Option<Picture>,
+}
+
+#[derive(Deserialize)]
+struct Picture {
+    w: u32,
+    h: u32,
+    /// Three bytes a pixel, as base64.
+    rgb: String,
 }
 
 #[derive(Serialize, Default)]
@@ -41,6 +54,46 @@ struct Reply {
     reused_tokens: usize,
     output_tokens: usize,
     millis: u128,
+}
+
+impl Picture {
+    fn print(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        (self.w, self.h, &self.rgb).hash(&mut h);
+        h.finish()
+    }
+    /// Small icons are easier to tell apart in a larger picture, so a small one
+    /// is stretched to about as much as the model can take in.
+    fn enlarged(&self) -> Res<(u32, u32, Vec<u8>)> {
+        use base64::Engine;
+        let old = base64::engine::general_purpose::STANDARD.decode(&self.rgb)?;
+        let (w, h) = (self.w as usize, self.h as usize);
+        if old.len() != w * h * 3 || w < 2 || h < 2 {
+            return Err("The picture is damaged.".into());
+        }
+        let f = (std::env::var("BERKELIUM_AREA").ok().and_then(|v| v.parse().ok()).unwrap_or(2_500_000f32) / (w * h) as f32).sqrt().min(2.);
+        if f < 1.1 {
+            return Ok((self.w, self.h, old));
+        }
+        let (nw, nh) = ((w as f32 * f) as usize, (h as f32 * f) as usize);
+        let mut new = Vec::with_capacity(nw * nh * 3);
+        for y in 0..nh {
+            let fy = (y as f32 / f).min((h - 2) as f32);
+            let (y0, ty) = (fy as usize, fy.fract());
+            for x in 0..nw {
+                let fx = (x as f32 / f).min((w - 2) as f32);
+                let (x0, tx) = (fx as usize, fx.fract());
+                for c in 0..3 {
+                    let at = |x: usize, y: usize| old[(y * w + x) * 3 + c] as f32;
+                    let top = at(x0, y0) * (1. - tx) + at(x0 + 1, y0) * tx;
+                    let low = at(x0, y0 + 1) * (1. - tx) + at(x0 + 1, y0 + 1) * tx;
+                    new.push((top * (1. - ty) + low * ty) as u8);
+                }
+            }
+        }
+        Ok((nw as u32, nh as u32, new))
+    }
 }
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
@@ -64,16 +117,33 @@ fn choose(ctx: &LlamaContext, at: i32, grammar: &mut LlamaSampler) -> LlamaToken
     token
 }
 
+/// Takes in some words. Only the last one's answer is worked out.
+fn read(ctx: &mut LlamaContext, batch: &mut LlamaBatch, tokens: &[LlamaToken], from: i32, check: &dyn Fn() -> Result<(), &'static str>) -> Res<()> {
+    for (n, chunk) in tokens.chunks(BATCH).enumerate() {
+        check()?;
+        batch.clear();
+        for (i, t) in chunk.iter().enumerate() {
+            let at = n * BATCH + i;
+            batch.add(*t, from + at as i32, &[0], at + 1 == tokens.len())?;
+        }
+        ctx.decode(batch)?;
+    }
+    Ok(())
+}
+
 fn main() -> Res<()> {
     berkelium_lock::engage()?;
-    let path = std::env::args().nth(1).ok_or("usage: berkelium-brain MODEL.gguf")?;
+    let path = std::env::args().nth(1).ok_or("usage: berkelium-brain MODEL.gguf [VISION.gguf]")?;
+    let vision = std::env::args().nth(2);
 
     let mut backend = LlamaBackend::init()?;
     backend.void_logs();
     let model = LlamaModel::load_from_file(&backend, &path, &LlamaModelParams::default().with_n_gpu_layers(999))?;
+    let batch_size = if vision.is_some() { PICTURE.max(BATCH as u32) } else { BATCH as u32 };
     let params = LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(CONTEXT))
-        .with_n_batch(BATCH as u32)
+        .with_n_batch(batch_size)
+        .with_n_ubatch(batch_size)
         .with_type_k(KvCacheType::Q8_0)
         .with_type_v(KvCacheType::Q8_0)
         // Some models keep only a short window of what they read. Keeping all of
@@ -84,6 +154,8 @@ fn main() -> Res<()> {
     let template = model.chat_template(None)?;
     // Gemma 4 marks its turns in a way the library doesn't know yet.
     let gemma = template.to_str().is_ok_and(|t| t.contains("<|turn>"));
+    // The larger ones expect to be told that they needn't think aloud.
+    let quiet = template.to_str().is_ok_and(|t| t.contains("<|channel>thought\\n<channel|>"));
 
     let mut out = std::io::stdout().lock();
     writeln!(out, "{{\"ready\":true}}")?;
@@ -92,6 +164,10 @@ fn main() -> Res<()> {
     // Tokens already in the model's memory. The instructions never change, so
     // each step only pays for the part of the screen that did.
     let mut held: Vec<LlamaToken> = Vec::new();
+    // Opened when the first picture comes, so text alone costs no extra memory.
+    let mut eyes: Option<MtmdContext> = None;
+    // The last picture, and where in the model's memory it ends.
+    let mut looked: Option<(u64, i32)> = None;
     let cancelled = Arc::new(AtomicBool::new(false));
     let (tx, requests) = channel();
     let flag = cancelled.clone();
@@ -108,41 +184,85 @@ fn main() -> Res<()> {
         let started = Instant::now();
         let mut answer = |line: &str| -> Res<Reply> {
             let req: Request = serde_json::from_str(line)?;
+            // The picture goes between the instructions and the rest.
+            let user = if req.picture.is_some() { format!("{}{}", mtmd_default_marker(), req.user.trim()) } else { req.user.trim().to_string() };
             let chat = [
                 LlamaChatMessage::new("system".into(), req.system.clone())?,
-                LlamaChatMessage::new("user".into(), req.user.clone())?,
+                LlamaChatMessage::new("user".into(), user.clone())?,
             ];
             let prompt = if gemma {
-                format!("<bos><|turn>system\n{}<turn|>\n<|turn>user\n{}<turn|>\n<|turn>model\n", req.system.trim(), req.user.trim())
+                format!("<bos><|turn>system\n{}<turn|>\n<|turn>user\n{}<turn|>\n<|turn>model\n{}", req.system.trim(), user, if quiet { "<|channel>thought\n<channel|>" } else { "" })
             } else {
                 model.apply_chat_template(&template, &chat, true)?
+            };
+            let (prompt, rest) = match prompt.split_once(mtmd_default_marker()) {
+                Some((a, b)) if req.picture.is_some() => (a.to_string(), Some(b.to_string())),
+                _ => (prompt, None),
             };
             let tokens = model.vocab().tokenize(prompt.as_bytes(), false, true);
             if tokens.len() + req.max_tokens > CONTEXT as usize {
                 return Err("The screen has too much on it to fit in the model's memory.".into());
             }
-            let mut keep = held.iter().zip(&tokens).take_while(|(a, b)| a == b).count();
-            keep = keep.min(tokens.len() - 1);
-            // Some models can't forget only the end. Then start again.
-            if !ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None)? {
-                ctx.clear_kv_cache();
-                keep = 0;
-            }
-            held.truncate(keep);
-
-            let mut batch = LlamaBatch::new(BATCH, 1);
-            let fresh = &tokens[keep..];
             let check = || if cancelled.load(Ordering::SeqCst) { Err("Stopped.") } else { Ok(()) };
-            for (n, chunk) in fresh.chunks(BATCH).enumerate() {
-                check()?;
-                batch.clear();
-                for (i, t) in chunk.iter().enumerate() {
-                    let at = keep + n * BATCH + i;
-                    batch.add(*t, at as i32, &[0], at + 1 == tokens.len())?;
+            let mut batch = LlamaBatch::new(BATCH, 1);
+            // The same picture after the same instructions is still in memory,
+            // so a second question about it only costs the question.
+            let print = req.picture.as_ref().map(Picture::print);
+            let same = match &looked {
+                Some((p, end)) if Some(*p) == print && held == tokens => Some(*end),
+                _ => None,
+            };
+            let keep;
+            let mut at;
+            if let Some(end) = same {
+                keep = end as usize;
+                at = end;
+                if !ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None)? {
+                    return Err("The picture could not be kept.".into()); // Starts clean next time.
                 }
-                ctx.decode(&mut batch)?;
-                held.extend_from_slice(chunk);
+            } else {
+                looked = None;
+                let mut shared = held.iter().zip(&tokens).take_while(|(a, b)| a == b).count().min(tokens.len() - 1);
+                // Some models can't forget only the end. Then start again.
+                if !ctx.clear_kv_cache_seq(Some(0), Some(shared as u32), None)? {
+                    ctx.clear_kv_cache();
+                    shared = 0;
+                }
+                keep = shared;
+                held.truncate(keep);
+                read(&mut ctx, &mut batch, &tokens[keep..], keep as i32, &check)?;
+                held.extend_from_slice(&tokens[keep..]);
+                at = held.len() as i32;
             }
+            if let (Some(p), Some(rest)) = (&req.picture, rest) {
+                if same.is_none() {
+                    let file = vision.as_ref().ok_or("This model can't look at pictures.")?;
+                    if eyes.is_none() {
+                        let setup = MtmdContextParams { image_max_tokens: PICTURE as i32, print_timings: false, ..Default::default() };
+                        eyes = Some(MtmdContext::init_from_file(file, &model, &setup)?);
+                    }
+                    let eyes = eyes.as_mut().expect("just opened");
+                    let (w, h, rgb) = p.enlarged()?;
+                    let image = MtmdBitmap::from_image_data(w, h, &rgb)?;
+                    let text = MtmdInputText { text: mtmd_default_marker().to_string(), add_special: false, parse_special: true };
+                    let parts = eyes.tokenize(text, &[&image])?;
+                    if held.len() + parts.total_tokens() + req.max_tokens > CONTEXT as usize {
+                        return Err("The screen has too much on it to fit in the model's memory.".into());
+                    }
+                    check()?;
+                    let t = Instant::now();
+                    at = parts.eval_chunks(eyes, &mut ctx, at, 0, batch_size as i32, true)?;
+                    eprintln!("picture {} tokens {} ms", parts.total_tokens(), t.elapsed().as_millis());
+                    looked = print.map(|p| (p, at));
+                }
+                let rest = model.vocab().tokenize(rest.as_bytes(), false, true);
+                if at as usize + rest.len() + req.max_tokens > CONTEXT as usize {
+                    return Err("The screen has too much on it to fit in the model's memory.".into());
+                }
+                read(&mut ctx, &mut batch, &rest, at, &check)?;
+                at += rest.len() as i32;
+            }
+            let mut last = batch.n_tokens() - 1;
 
             if req.max_tokens == 0 {
                 return Ok(Reply { prompt_tokens: tokens.len(), reused_tokens: keep, ..Default::default() }); // Only reading ahead.
@@ -152,16 +272,21 @@ fn main() -> Res<()> {
             let mut count = 0;
             while count < req.max_tokens {
                 check()?;
-                let token = choose(&ctx, batch.n_tokens() - 1, &mut grammar);
+                let token = choose(&ctx, last, &mut grammar);
                 if model.vocab().is_eog(token) {
                     break;
                 }
                 bytes.extend(model.vocab().token_to_piece(token, false, None));
                 count += 1;
                 batch.clear();
-                batch.add(token, held.len() as i32, &[0], true)?;
+                batch.add(token, at, &[0], true)?;
                 ctx.decode(&mut batch)?;
-                held.push(token);
+                at += 1;
+                last = 0;
+                // What follows a picture is read again next time.
+                if req.picture.is_none() {
+                    held.push(token);
+                }
             }
             Ok(Reply {
                 text: Some(String::from_utf8_lossy(&bytes).into_owned()),
@@ -178,6 +303,7 @@ fn main() -> Res<()> {
                 // anything else, start clean.
                 if !cancelled.load(Ordering::SeqCst) {
                     held.clear();
+                    looked = None;
                     ctx.clear_kv_cache();
                 }
                 Reply { error: Some(e.to_string()), ..Default::default() }
