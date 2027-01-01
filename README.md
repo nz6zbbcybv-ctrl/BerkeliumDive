@@ -23,7 +23,7 @@ It tries to get online from inside the lock four different ways and shows you th
 | Model | Yours to choose | OpenAI's |
 | Source code | Public | Closed |
 | Harder, unfamiliar tasks | **Weaker**, but it can now work through requests with several parts | **Stronger** |
-| Apps that draw their own controls | Can see, click and drag in them, if you turn that on. About 5 seconds a step, and [not yet reliable](#seeing-apps) | Can see them |
+| Apps that draw their own controls | Can see, click and drag in them, if you turn that on. About 4 seconds a step, and [not yet reliable](#seeing-apps) | Can see them |
 
 ## How much it may do
 
@@ -48,10 +48,12 @@ How well it works, measured on an M4 Max with 64 GB:
 
 | Test | Result |
 |---|---|
-| Finding icons with no names, in drawn test windows | 42 of 48, about 5 s each |
+| Finding icons with no names, in drawn test windows | 44 of 48, about 3 s each |
+| Finding 40 controls in saved pictures of DaVinci Resolve that weren't used to choose the method | 35 of 40, about 4 s each. The version before found 17, in about 5 s |
+| Working out where to drop something, such as "the start of the Video 1 track", in saved pictures of Resolve | 18 of 19 |
 | Editing a short film in DaVinci Resolve, seven requests in a row | Four full runs, with fixes in between: none right (the window was hidden), 2 of 7, 3 of 7, then 6 of 7 |
 
-Resolve is the only real app this has been tried in, and the fixes were made while testing in it, so expect less elsewhere. In the best run it put a title 33 seconds into the film and said it was at the start. **Check its work.**
+Resolve is the only real app this has been tried in, and the fixes were made while testing in it, so expect less elsewhere. In the best run it put a title 33 seconds into the film and said it was at the start. The film runs were made before the two improvements above and haven't been repeated since. **Check its work.**
 
 ## Fish Audio voice (optional)
 

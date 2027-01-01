@@ -37,6 +37,10 @@ pub trait Planner {
     /// The picture that goes with what is asked next, until told otherwise.
     /// `listed` is whether the screen also has numbered controls.
     fn show(&mut self, _: Option<&crate::sight::Picture>, _listed: bool) {}
+    /// Says where something is in the picture, as `sight::BOX`.
+    fn point(&mut self, system: &str, user: &str) -> Result<String, String> {
+        self.write(system, user, crate::sight::BOX)
+    }
     /// Writes ordinary text instead of choosing an action.
     fn write(&mut self, _system: &str, _user: &str, _grammar: &str) -> Result<String, String> {
         Err("This model can only choose actions.".into())
@@ -225,7 +229,7 @@ impl Agent<'_> {
                                 history.push(format!("Part done: {}", clean(&all[at], 200)));
                                 (at, tried, menus_of) = (at + 1, 0, None);
                             } else if all[at].to_lowercase().split_whitespace().next().is_some_and(|w| ["drag", "put", "add", "place", "move", "drop"].contains(&w)) {
-                                return Ok(Outcome::Done { message: format!("I dragged {thing} to {place}.") });
+                                return Ok(Outcome::Done { message: format!("I dragged {thing} to {place}, and something changed there. Have a quick look to check it’s where you want it.") });
                             } else {
                                 history.push(format!("{what}: it worked, it is there now. Don't drag it again"));
                             }
@@ -267,14 +271,11 @@ impl Agent<'_> {
             // First what to press, then where it is. Asked together, small
             // icons were often missed. The picture is still in memory, so the
             // second question is quick.
-            if screen.picture.is_some() {
-                let mut find = |what: &str| {
-                    let reply = self.planner.write(&prompt::system(&screen), &crate::sight::find(what), crate::sight::BOX)?;
-                    crate::sight::spot(&reply).ok_or_else(|| format!("I couldn’t find {what}."))
-                };
+            if let Some(picture) = &screen.picture {
+                let system = prompt::system(&screen);
                 match &mut step.action {
-                    Action::ClickSeen { what, spot, .. } => *spot = find(what)?,
-                    Action::DragSeen { what, onto, spot, to } => (*spot, *to) = (find(what)?, find(onto)?),
+                    Action::ClickSeen { what, spot, .. } => *spot = crate::sight::locate(self.planner, &system, picture, what, None)?.0,
+                    Action::DragSeen { what, onto, spot, to } => (*spot, *to) = crate::sight::locate(self.planner, &system, picture, what, Some(onto))?,
                     _ => {}
                 }
             }

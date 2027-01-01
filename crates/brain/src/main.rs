@@ -25,12 +25,17 @@ const CONTEXT: u32 = 12288;
 const BATCH: usize = 512;
 /// A picture becomes up to this many tokens, which have to be read in one go.
 const PICTURE: u32 = 1120;
+/// The side of the square that becomes one token.
+const TILE: f32 = 48.;
 
 #[derive(Deserialize)]
 struct Request {
     system: String,
     user: String,
     grammar: String,
+    /// How the answer begins. The grammar and the reply leave it out.
+    #[serde(default)]
+    start: String,
     max_tokens: usize,
     #[serde(default)]
     picture: Option<Picture>,
@@ -42,6 +47,8 @@ struct Picture {
     h: u32,
     /// Three bytes a pixel, as base64.
     rgb: String,
+    /// How many tokens to spend on it. Fewer is faster.
+    detail: u32,
 }
 
 #[derive(Serialize, Default)]
@@ -60,7 +67,7 @@ impl Picture {
     fn print(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let mut h = DefaultHasher::new();
-        (self.w, self.h, &self.rgb).hash(&mut h);
+        (self.w, self.h, self.detail, &self.rgb).hash(&mut h);
         h.finish()
     }
     /// Small icons are easier to tell apart in a larger picture, so a small one
@@ -72,17 +79,22 @@ impl Picture {
         if old.len() != w * h * 3 || w < 2 || h < 2 {
             return Err("The picture is damaged.".into());
         }
-        let f = (2_500_000. / (w * h) as f32).sqrt().min(2.);
-        if f < 1.1 {
-            return Ok((self.w, self.h, old));
+        // Sides are whole numbers of the model's tiles. Otherwise the picture gets
+        // black edges, and every place the model points at is a little off.
+        let most = self.detail.clamp(1, PICTURE) as f32;
+        let f = (most * TILE * TILE / (w * h) as f32).sqrt().min(5.);
+        let (mut tw, mut th) = ((w as f32 * f / TILE).round().max(1.), (h as f32 * f / TILE).round().max(1.));
+        while tw * th > most {
+            if tw * h as f32 > th * w as f32 { tw -= 1. } else { th -= 1. }
         }
-        let (nw, nh) = ((w as f32 * f) as usize, (h as f32 * f) as usize);
+        let (nw, nh) = ((tw * TILE) as usize, (th * TILE) as usize);
+        let (gx, gy) = (nw as f32 / w as f32, nh as f32 / h as f32);
         let mut new = Vec::with_capacity(nw * nh * 3);
         for y in 0..nh {
-            let fy = (y as f32 / f).min((h - 2) as f32);
+            let fy = (y as f32 / gy).min((h - 2) as f32);
             let (y0, ty) = (fy as usize, fy.fract());
             for x in 0..nw {
-                let fx = (x as f32 / f).min((w - 2) as f32);
+                let fx = (x as f32 / gx).min((w - 2) as f32);
                 let (x0, tx) = (fx as usize, fx.fract());
                 for c in 0..3 {
                     let at = |x: usize, y: usize| old[(y * w + x) * 3 + c] as f32;
@@ -149,6 +161,9 @@ fn main() -> Res<()> {
         // Some models keep only a short window of what they read. Keeping all of
         // it is what lets the next step reuse this one.
         .with_swa_full(true)
+        // The second is the shelf, below. Both share the same memory.
+        .with_n_seq_max(2)
+        .with_kv_unified(true)
         .with_flash_attention_policy(1);
     let mut ctx = model.new_context(&backend, params)?;
     let template = model.chat_template(None)?;
@@ -164,6 +179,9 @@ fn main() -> Res<()> {
     // Tokens already in the model's memory. The instructions never change, so
     // each step only pays for the part of the screen that did.
     let mut held: Vec<LlamaToken> = Vec::new();
+    // The app's long instructions, kept aside while a short question with
+    // instructions of its own is answered. They take half a second to read.
+    let mut shelf: Vec<LlamaToken> = Vec::new();
     // Opened when the first picture comes, so text alone costs no extra memory.
     let mut eyes: Option<MtmdContext> = None;
     // The last picture, and where in the model's memory it ends.
@@ -195,6 +213,7 @@ fn main() -> Res<()> {
             } else {
                 model.apply_chat_template(&template, &chat, true)?
             };
+            let prompt = prompt + &req.start;
             let (prompt, rest) = match prompt.split_once(mtmd_default_marker()) {
                 Some((a, b)) if req.picture.is_some() => (a.to_string(), Some(b.to_string())),
                 _ => (prompt, None),
@@ -222,10 +241,23 @@ fn main() -> Res<()> {
                 }
             } else {
                 looked = None;
-                let mut shared = held.iter().zip(&tokens).take_while(|(a, b)| a == b).count().min(tokens.len() - 1);
+                let alike = |old: &[LlamaToken]| old.iter().zip(&tokens).take_while(|(a, b)| a == b).count().min(tokens.len() - 1);
+                let mut shared = alike(&held);
+                if alike(&shelf) > shared {
+                    shared = alike(&shelf);
+                    if !ctx.clear_kv_cache_seq(Some(0), None, None)? {
+                        return Err("The model's memory could not be cleared.".into());
+                    }
+                    ctx.copy_kv_cache_seq(1, 0, None, Some(shared as u32))?;
+                    held.clone_from(&shelf);
+                } else if !shelf.is_empty() && shared < shelf.len() && shelf.len() + tokens.len() + PICTURE as usize + req.max_tokens > CONTEXT as usize {
+                    ctx.clear_kv_cache_seq(Some(1), None, None)?; // Its room is needed.
+                    shelf.clear();
+                }
                 // Some models can't forget only the end. Then start again.
                 if !ctx.clear_kv_cache_seq(Some(0), Some(shared as u32), None)? {
                     ctx.clear_kv_cache();
+                    shelf.clear();
                     shared = 0;
                 }
                 keep = shared;
@@ -233,6 +265,12 @@ fn main() -> Res<()> {
                 read(&mut ctx, &mut batch, &tokens[keep..], keep as i32, &check)?;
                 held.extend_from_slice(&tokens[keep..]);
                 at = held.len() as i32;
+                // With a picture, this much is only the instructions.
+                if req.picture.is_some() && held.len() > BATCH && held != shelf {
+                    ctx.clear_kv_cache_seq(Some(1), None, None)?;
+                    ctx.copy_kv_cache_seq(0, 1, None, Some(held.len() as u32))?;
+                    shelf.clone_from(&held);
+                }
             }
             if let (Some(p), Some(rest)) = (&req.picture, rest) {
                 if same.is_none() {
@@ -301,6 +339,7 @@ fn main() -> Res<()> {
                 // anything else, start clean.
                 if !cancelled.load(Ordering::SeqCst) {
                     held.clear();
+                    shelf.clear();
                     looked = None;
                     ctx.clear_kv_cache();
                 }

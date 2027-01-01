@@ -2,14 +2,30 @@
 // their own controls. The picture stays in memory, is never written anywhere,
 // and is gone when this program ends a moment later. The caller has already cut
 // it off from the internet.
-//   berkelium-eyes PID     prints {"words":[{"text":…,"x":…,"y":…,"w":…,"h":…}],
+//   berkelium-eyes PID [picture]   without the words if only the picture is
+//                          wanted, which is quicker. Prints {"words":[{"text":…,"x":…,"y":…,"w":…,"h":…}],
 //                          "w":…,"h":…,"rgb":…,"at":[x,y,w,h]} in screen points
 import AppKit
 import ScreenCaptureKit
 import Vision
 
+//   berkelium-eyes warm    gets macOS's text reader ready. Looks at nothing.
 func fail(_ why: String) -> Never { FileHandle.standardError.write(Data((why + "\n").utf8)); exit(1) }
-guard CommandLine.arguments.count == 2, let pid = Int32(CommandLine.arguments[1]) else { fail("usage: berkelium-eyes PID") }
+if CommandLine.arguments.dropFirst().first == "warm" {
+    // The first read after installing can take half a minute.
+    let c = CGContext(data: nil, width: 400, height: 80, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    c.setFillColor(CGColor(gray: 1, alpha: 1))
+    c.fill([CGRect(x: 0, y: 0, width: 400, height: 80)])
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: c, flipped: false)
+    ("Getting ready" as NSString).draw(at: NSPoint(x: 20, y: 20), withAttributes: [.font: NSFont.systemFont(ofSize: 32)])
+    let read = VNRecognizeTextRequest()
+    read.recognitionLevel = .accurate
+    read.usesLanguageCorrection = false
+    try? VNImageRequestHandler(cgImage: c.makeImage()!).perform([read])
+    print(read.results?.first?.topCandidates(1).first?.string ?? "nothing")
+    exit(0)
+}
+guard CommandLine.arguments.count >= 2, let pid = Int32(CommandLine.arguments[1]) else { fail("usage: berkelium-eyes PID") }
 guard CGPreflightScreenCaptureAccess() else { fail("Screen recording is not allowed.") }
 
 struct Words: Encodable { let text: String; let x, y, w, h: Double }
@@ -51,7 +67,7 @@ Task {
         let read = VNRecognizeTextRequest()
         read.recognitionLevel = .accurate
         read.usesLanguageCorrection = false // It would "correct" names.
-        try VNImageRequestHandler(cgImage: picture).perform([read])
+        if !CommandLine.arguments.contains("picture") { try VNImageRequestHandler(cgImage: picture).perform([read]) }
         let f = window.frame
         let words = (read.results ?? []).compactMap { r -> Words? in
             guard let best = r.topCandidates(1).first, best.confidence > 0.3 else { return nil }

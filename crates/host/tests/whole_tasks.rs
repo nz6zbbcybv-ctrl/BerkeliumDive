@@ -111,7 +111,9 @@ impl Session for Person {
 #[ignore = "needs a model"]
 fn whole_tasks() {
     let built = std::path::Path::new(env!("CARGO_BIN_EXE_berkelium")).with_file_name("berkelium-brain");
-    let _ = std::fs::copy(built, berkelium_host::helper("berkelium-brain"));
+    // macOS won't run a program that was written over while in use.
+    let to = berkelium_host::helper("berkelium-brain");
+    let _ = (std::fs::remove_file(&to), std::fs::copy(built, &to));
     let mut brain = Brain::new(std::env::var_os("BERKELIUM_MODEL").map(Into::into).unwrap_or_else(|| models::find()[0].path.clone()));
     type Check = fn(&Pretend, &Person, &str) -> bool;
     let tasks: [(&str, Answer, Check); 11] = [

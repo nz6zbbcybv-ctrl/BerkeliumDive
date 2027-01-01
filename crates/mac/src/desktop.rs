@@ -332,7 +332,7 @@ impl Desktop for MacDesktop {
                 let was = seen.picture.as_ref().ok_or("There is no picture of this window.")?;
                 app.set_flag("AXFrontmost", true);
                 sleep(Duration::from_millis(60));
-                let now = eyes::read(pid).1.ok_or("I couldn't look at the window again.")?;
+                let now = eyes::picture(pid).ok_or("I couldn't look at the window again.")?;
                 if was.unlike(&now, *spot) > 0.25 {
                     return Err("That part of the window changed before I could press it. Look again.".into());
                 }

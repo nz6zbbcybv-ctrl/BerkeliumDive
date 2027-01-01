@@ -42,7 +42,10 @@ extern "C" {
 }
 
 pub fn turn(on: bool) {
-    ON.store(on, Ordering::SeqCst);
+    if !ON.swap(on, Ordering::SeqCst) && on {
+        // macOS takes a while to get its text reader ready the first time.
+        std::thread::spawn(|| helper().and_then(|h| Command::new(h).arg("warm").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()));
+    }
 }
 /// Whether macOS lets us take a picture of a window. With `prompt`, it asks.
 pub fn allowed(prompt: bool) -> bool {
@@ -75,8 +78,18 @@ pub fn speaks_fully(screen: &Screen, seen: &[Sight]) -> bool {
 
 /// The words in the window, and the picture itself.
 pub fn read(pid: i32) -> (Vec<Sight>, Option<Picture>) {
-    let Some(helper) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("berkelium-eyes"))) else { return (vec![], None) };
-    let Ok(mut child) = Command::new(helper).arg(pid.to_string()).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return (vec![], None) };
+    run(pid, true)
+}
+/// Only the picture, which is quicker than reading the words in it too.
+pub fn picture(pid: i32) -> Option<Picture> {
+    run(pid, false).1
+}
+fn helper() -> Option<std::path::PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.join("berkelium-eyes"))
+}
+fn run(pid: i32, words: bool) -> (Vec<Sight>, Option<Picture>) {
+    let Some(helper) = helper() else { return (vec![], None) };
+    let Ok(mut child) = Command::new(helper).arg(pid.to_string()).args((!words).then_some("picture")).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return (vec![], None) };
     let mut out = child.stdout.take().expect("piped");
     let text = std::thread::spawn(move || { let mut s = String::new(); let _ = out.read_to_string(&mut s); s });
     let until = Instant::now() + LIMIT;
