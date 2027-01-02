@@ -2,9 +2,9 @@
 //! one JSON object per line, so any window on any system can sit in front.
 //! When the window closes, stdin ends, and everything here ends with it.
 
-use crate::{brain::{Brain, Wire}, models};
+use crate::{brain::{Brain, Wire}, models, online::{Line, Online}};
 use berkelium_core::log::{folder, Log};
-use berkelium_core::{agent::open_only, prompt, Agent, Answer, Desktop, Event, Mode, Outcome, Question, Session};
+use berkelium_core::{agent::open_only, prompt, Agent, Answer, Desktop, Event, Mode, Outcome, Planner, Question, Session};
 use berkelium_mac::MacDesktop;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -41,6 +41,18 @@ enum Command {
     },
     Verify,
     ChooseModel { path: PathBuf },
+    /// Think with a model at this company from now on. Without one, go back to
+    /// the model on this computer.
+    Online {
+        #[serde(default)]
+        provider: String,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        sees: bool,
+    },
+    /// What the online model answered, or why it didn't.
+    Thought { id: u64, text: Option<String>, error: Option<String> },
     RequestAccess,
     ClearHistory,
 }
@@ -50,10 +62,11 @@ enum Work {
     Warm,
     Hint(String, u64),
     Model(PathBuf),
+    Online(Option<(String, String, bool)>),
 }
 
-#[derive(Default)]
 struct Shared {
+    line: Arc<Line>,
     answers: Mutex<Option<Sender<Answer>>>,
     stop: AtomicBool,
     wire: Mutex<Wire>,
@@ -91,7 +104,16 @@ fn emit_as(kind: &str, value: impl serde::Serialize) {
 
 pub fn serve() {
     let _ = std::fs::create_dir_all(folder());
-    let shared = Arc::new(Shared { pace: AtomicU64::new(120), ..Default::default() });
+    let shared = Arc::new(Shared {
+        line: Arc::new(Line::new(|q| emit(&q))),
+        answers: Default::default(),
+        stop: Default::default(),
+        wire: Default::default(),
+        busy: Default::default(),
+        hint: Default::default(),
+        hinted: Default::default(),
+        pace: AtomicU64::new(120),
+    });
     let (work, inbox) = channel();
     let theirs = shared.clone();
     std::thread::spawn(move || worker(theirs, inbox));
@@ -126,6 +148,7 @@ pub fn serve() {
                         shared.drop_hint();
                     }
                     shared.wire.lock().unwrap().clear();
+                    shared.line.clear();
                     let _ = work.send(Work::Goal(goal, mode));
                 }
             }
@@ -142,6 +165,13 @@ pub fn serve() {
                 shared.stop.store(true, Ordering::SeqCst);
                 shared.answers.lock().unwrap().take(); // Dropping it counts as a no.
                 shared.wire.lock().unwrap().cancel();
+                shared.line.cancel();
+            }
+            Command::Thought { id, text, error } => {
+                shared.line.heard(id, text.ok_or_else(|| error.unwrap_or_else(|| "The online model didn’t answer.".into())));
+            }
+            Command::Online { provider, model, sees } => {
+                let _ = work.send(Work::Online((!provider.is_empty() && !model.is_empty()).then_some((provider, model, sees))));
             }
             Command::Warm => {
                 if !shared.busy.load(Ordering::SeqCst) {
@@ -192,6 +222,8 @@ pub fn serve() {
 /// One thread owns the desktop and the model, so only one task can ever run.
 fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
     let mut brain: Option<Brain> = None;
+    // While there is one, it does the thinking and the model here stays closed.
+    let mut online: Option<Online> = None;
     let mut past = Vec::new();
     loop {
         match inbox.recv_timeout(Duration::from_secs(20)) {
@@ -206,6 +238,23 @@ fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
                 *shared.wire.lock().unwrap() = new.wire();
                 brain = Some(new);
             }
+            Ok(Work::Online(choice)) => {
+                match choice {
+                    Some((provider, model, sees)) => {
+                        if !online.as_ref().is_some_and(|o| o.same(&provider, &model)) {
+                            // What was said before was not said to this company.
+                            past.clear();
+                        }
+                        if let Some(b) = &mut brain {
+                            b.unload();
+                        }
+                        online = Some(Online::new(provider, model, sees, shared.line.clone()));
+                    }
+                    None => online = None,
+                }
+            }
+            // Nothing goes to a company before the person sends the request.
+            Ok(Work::Warm | Work::Hint(..)) if online.is_some() => {}
             // Loading, and reading the instructions, start when the person begins
             // to ask, not when they finish.
             Ok(Work::Warm) => {
@@ -229,17 +278,22 @@ fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
                 shared.hinted.lock().unwrap().clear();
             }
             Ok(Work::Goal(goal, mode)) => {
-                let outcome = match &mut brain {
+                // Loading can take several seconds. Say so.
+                if online.is_none() && brain.as_ref().is_some_and(|b| !b.loaded()) && prompt::small_talk(&goal).is_none() {
+                    emit(&json!({ "event": "waking" }));
+                }
+                let planner = match (&mut online, &mut brain) {
+                    (Some(o), _) => Some(o as &mut dyn Planner),
+                    (None, Some(b)) => Some(b as &mut dyn Planner),
+                    _ => None,
+                };
+                let outcome = match planner {
                     None => Outcome::Stuck { why: "There is no model to think with yet.".into() },
-                    Some(brain) => {
-                        // Loading can take several seconds. Say so.
-                        if !brain.loaded() && prompt::small_talk(&goal).is_none() {
-                            emit(&json!({ "event": "waking" }));
-                        }
+                    Some(planner) => {
                         let mut log = Log::open(&folder().join("history.jsonl")).unwrap_or_else(|_| Log::off());
                         Agent {
                             desktop: &mut MacDesktop::new(),
-                            planner: brain,
+                            planner,
                             session: &mut Window { shared: &shared },
                             log: &mut log,
                             max_steps: 30,

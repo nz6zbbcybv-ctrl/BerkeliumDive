@@ -1,6 +1,6 @@
 # Berkelium Dive
 
-**A private computer assistant that runs entirely on your Mac.** Say or type what you want done, and it clicks, types and chooses menus for you. The model, the speech and the voice all run on your Mac, and macOS itself cuts Berkelium Dive off from the internet. The one exception is an optional Fish Audio voice, which is off until you turn it on.
+**A private computer assistant that runs on your Mac.** Say or type what you want done, and it clicks, types and chooses menus for you. The model, the speech and the voice all run on your Mac, and macOS itself cuts Berkelium Dive off from the internet. There are two exceptions, both off until you turn them on: [online models](#online-models-optional) and a [Fish Audio voice](#fish-audio-voice-optional).
 
 ![Berkelium Dive partway through a task](docs/task.png)
 
@@ -18,9 +18,9 @@ It tries to get online from inside the lock four different ways and shows you th
 
 | | Berkelium Dive | ChatGPT Skydive |
 |---|---|---|
-| Where your screen goes | Nowhere. It reads control names on your Mac. Pictures are off unless you turn them on, and never leave memory | Live video of your desktop, streamed to OpenAI |
+| Where your screen goes | Nowhere, unless you pick an online model. It reads control names on your Mac. Pictures are off unless you turn them on | Live video of your desktop, streamed to OpenAI |
 | Usage limits | None | [About 5 hours a week](https://pcworld.com/article/3313128/chatgpts-new-skydive-voice-controls-chew-through-a-weeks-usage-in-hours.html) on the $100 plan |
-| Model | Yours to choose | OpenAI's |
+| Model | Yours to choose: on your Mac, or online with your own key | OpenAI's |
 | Source code | Public | Closed |
 | Harder, unfamiliar tasks | **Weaker**, but it can now work through requests with several parts | **Stronger** |
 | Apps that draw their own controls | Can see, click and drag in them, if you turn that on. About 4 seconds a step, and [not yet reliable](#seeing-apps) | Can see them |
@@ -48,12 +48,22 @@ How well it works, measured on an M4 Max with 64 GB:
 
 | Test | Result |
 |---|---|
-| Finding icons with no names, in drawn test windows | 44 of 48, about 3 s each |
-| Finding 40 controls in saved pictures of DaVinci Resolve that weren't used to choose the method | 35 of 40, about 4 s each. The version before found 17, in about 5 s |
+| Finding icons with no names, in drawn test windows | 45 of 48, about 3 s each |
+| Finding controls in saved pictures of DaVinci Resolve | 80 of 91, about 4 s each. The version before found 75 |
+| Of those, 25 tiny icons such as play, skip and loop | 22. The version before found 16. This set was used while working on it |
+| 31 tiny icons in drawn windows that weren't used to choose the method | 24. The version before found 22 |
 | Working out where to drop something, such as "the start of the Video 1 track", in saved pictures of Resolve | 18 of 19 |
 | Editing a short film in DaVinci Resolve, seven requests in a row | Four full runs, with fixes in between: none right (the window was hidden), 2 of 7, 3 of 7, then 6 of 7 |
 
-Resolve is the only real app this has been tried in, and the fixes were made while testing in it, so expect less elsewhere. In the best run it put a title 33 seconds into the film and said it was at the start. The film runs were made before the two improvements above and haven't been repeated since. **Check its work.**
+Resolve is the only real app this has been tried in, and the fixes were made while testing in it, so expect less elsewhere. In the best run it put a title 33 seconds into the film and said it was at the start. It now checks where a dragged thing landed, moves it once if that was wrong, and says so if it still is. That check spots this very mistake in the recording of that run. But the film runs were made before all these improvements and haven't been repeated since. **Check its work.**
+
+## Online models (optional)
+
+Pick the model from the menu in the bar: a chip means it runs on your Mac, a cloud means it is online. To use online ones, turn on **Use online models** in Settings, reopen Berkelium Dive and paste your own API key for OpenAI, Anthropic, Google, OpenRouter, or any other `https://` service that works like OpenAI's. Its models then appear in the menu. Keys are kept in your keychain.
+
+While an online model is picked, **each request you send goes to that company, together with the text of the window in front**, and a picture of the window if you turned on seeing apps. The company may charge you, and its own rules apply to what it receives. Nothing is sent while you are still typing, the contents of password fields are never read, and it won't work with an online model while a password app is in front. The rules about what needs your yes are the same.
+
+A separate small program does the sending. Everything else stays locked offline. It has been tested against stand-ins for these companies, and the real ones with a made-up key, but not yet with a real key. So how well each model operates a Mac hasn't been measured.
 
 ## Fish Audio voice (optional)
 
@@ -73,6 +83,7 @@ If you want the most capable assistant and don't mind the cloud, use Skydive. Be
 
 | Part | Made with | Licence |
 |---|---|---|
+| Pictures for online models | [jpeg-encoder](https://github.com/vstroebel/jpeg-encoder) | MIT or Apache 2.0, and IJG |
 | Rules, task loop, network lock, control of apps | Rust | This project's |
 | Running the model | [llama.cpp](https://github.com/ggml-org/llama.cpp) through [llama-cpp-2](https://github.com/utilityai/llama-cpp-rs), on Metal | MIT; MIT or Apache 2.0 |
 | Talking to macOS from Rust | [objc2](https://github.com/madsmtm/objc2) and [core-graphics](https://github.com/servo/core-foundation-rs) | MIT; MIT or Apache 2.0 |
@@ -112,8 +123,8 @@ It never touches password fields or password managers. Moving the mouse, clickin
 
 ## What it can't do
 
-- **See reliably.** Without the setting above it can't use apps that don't name their controls. With it, it still misreads small icons and can drop things in the wrong place.
-- **Match a frontier model.** Long or unusual tasks will fail more often.
+- **See reliably.** Without the setting above it can't use apps that don't name their controls. With it, it still misreads some small icons, and can drop things in the wrong place. It checks most drops, but not every kind of place.
+- **Match a frontier model** with the ones that run on your Mac. Long or unusual tasks will fail more often.
 - **Keep other apps offline.** The lock covers Berkelium Dive. If you ask it to use your browser, the browser is still online.
 - **Understand risky buttons in every language.** Its word lists are English. Buttons in other scripts always ask, which is safe but slow.
 - **Run on Windows or Linux yet.** The core and the Linux lock are written to be portable, but nothing can operate those desktops yet.

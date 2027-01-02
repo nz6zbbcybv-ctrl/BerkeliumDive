@@ -31,7 +31,7 @@ fn finds_unnamed_controls() {
         // A place to drop something, not a control to press.
         if t["place"] == true {
             let began = std::time::Instant::now();
-            let (_, to) = sight::locate(&mut brain, &prompt::system(&screen), picture, "the play button", Some(ask)).unwrap();
+            let (_, to) = sight::locate(&mut brain, &prompt::system(&screen), picture, &format!("Put it at {ask}"), "the play button", Some(ask)).unwrap();
             times.push(began.elapsed().as_millis() as u64);
             let p = picture.on_screen(to);
             let (x, y) = (p[0] + p[2] / 2., p[1] + p[3] / 2.);
@@ -45,7 +45,7 @@ fn finds_unnamed_controls() {
         let mut action = Step::parse(&reply).unwrap().action;
         if let Action::ClickSeen { what, spot, .. } = &mut action {
             let began = std::time::Instant::now();
-            *spot = sight::locate(&mut brain, &prompt::system(&screen), picture, what, None).unwrap().0;
+            *spot = sight::locate(&mut brain, &prompt::system(&screen), picture, &format!("Click {ask}"), what, None).unwrap().0;
             *times.last_mut().unwrap() += began.elapsed().as_millis() as u64;
         }
         let mut named = String::new();

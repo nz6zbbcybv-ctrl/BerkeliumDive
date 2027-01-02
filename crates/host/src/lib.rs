@@ -2,6 +2,7 @@
 
 pub mod brain;
 pub mod models;
+pub mod online;
 #[cfg(target_os = "macos")]
 pub mod serve;
 

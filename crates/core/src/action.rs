@@ -113,10 +113,75 @@ pub fn grammar(not: Option<&Action>, seeing: bool, listed: bool) -> String {
     for (rule, same) in [("seen", matches!(not, Some(Action::ClickSeen { .. }))), ("drag", matches!(not, Some(Action::DragSeen { .. }))), ("type", matches!(not, Some(Action::TypeText { .. })))] {
         if !same { more.push(rule) }
     }
-    base.replacen("act ::= ", &format!("act ::= {} | ", more.join(" | ")), 1) + r#"seen ::= "\"click_seen\",\"what\":" short ",\"times\":" [12]
-drag ::= "\"drag_seen\",\"what\":" short ",\"onto\":" short
+    base.replacen("act ::= ", &format!("act ::= {} | ", more.join(" | ")), 1) + r#"seen ::= "\"click_seen\",\"what\":" named ",\"times\":" [12]
+drag ::= "\"drag_seen\",\"what\":" named ",\"onto\":" named
 type ::= "\"type_text\",\"text\":" long
+named ::= "\"" char{1,110} "\""
 "#
+}
+
+/// The kinds of action an answer may use now, by the same rules as `grammar`.
+pub fn kinds(not: Option<&Action>, seeing: bool, listed: bool) -> Vec<String> {
+    let g = grammar(not, seeing, listed);
+    let rule = |name: &str| g.lines().find_map(|l| l.strip_prefix(name)?.strip_prefix(" ::= "));
+    rule("act").unwrap_or_default().split(" | ").filter_map(|r| {
+        let text = if r.starts_with('"') { r } else { rule(r)? };
+        text.split("\\\"").nth(1).map(str::to_string)
+    }).collect()
+}
+
+/// A model that runs elsewhere can't be held to the grammar, so its answer is
+/// read here instead. Only an allowed action with exactly its own fields gets
+/// through, and anything else it added is dropped.
+pub fn tidy(text: &str, kinds: &[String]) -> Result<String, String> {
+    use serde_json::{json, Map, Value};
+    let from = text.find('{').ok_or("there was no JSON object in it")?;
+    let all: Value = serde_json::Deserializer::from_str(&text[from..]).into_iter().next().and_then(Result::ok).ok_or("the JSON could not be read")?;
+    let act = all["do"].as_str().ok_or("\"do\" was missing")?;
+    if !kinds.iter().any(|k| k == act) {
+        return Err(format!("\"{}\" is not an action you can use now. Use one of: {}", act.chars().take(30).collect::<String>(), kinds.join(", ")));
+    }
+    // Control characters could press keys that nobody sees.
+    let plain = |v: &Value| v.as_str().map(|s| s.replace("\r\n", "\n").chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect::<String>());
+    let words = |k: &str, most: usize, empty: bool| -> Result<Value, String> {
+        let t = plain(&all[k]).ok_or(format!("\"{k}\" must be text"))?;
+        match t.chars().count() {
+            0 if !empty => Err(format!("\"{k}\" was empty")),
+            n if n > most => Err(format!("\"{k}\" was longer than {most} characters")),
+            _ => Ok(t.into()),
+        }
+    };
+    let number = |k: &str| all[k].as_u64().filter(|n| *n <= 9999).map(Value::from).ok_or(format!("\"{k}\" must be a number from the list"));
+    let mut out = Map::new();
+    let note = plain(&all["note"]).unwrap_or_default().replace('\n', " ");
+    out.insert("note".into(), note.chars().take(60).collect::<String>().into());
+    out.insert("do".into(), act.into());
+    let mut put = |k: &str, v: Value| out.insert(k.into(), v);
+    match act {
+        "open_app" => { put("app", words("app", 100, false)?); }
+        "go_to" => { put("path", words("path", 1000, false)?); }
+        "click" => { put("id", number("id")?); }
+        "set_text" => { put("id", number("id")?); put("text", words("text", 8000, true)?); }
+        "replace_text" => { put("id", number("id")?); put("old", words("old", 8000, false)?); put("new", words("new", 8000, true)?); }
+        "move_file" => { put("id", number("id")?); put("into", number("into")?); }
+        "press_keys" => { put("keys", words("keys", 60, false)?); }
+        "choose_menu" => {
+            let path: Vec<String> = all["path"].as_array().into_iter().flatten().filter_map(plain).filter(|p| !p.is_empty()).collect();
+            if !(2..=4).contains(&path.len()) {
+                return Err("\"path\" must name the menu and then the item in it".into());
+            }
+            put("path", json!(path));
+        }
+        "scroll" => { put("id", number("id")?); put("down", all["down"].as_bool().unwrap_or(true).into()); }
+        "ask_user" => { put("question", words("question", 600, false)?); }
+        "done" => { put("message", words("message", 4000, false)?); }
+        "click_seen" => { put("what", words("what", 200, false)?); put("times", if all["times"] == 2 { 2 } else { 1 }.into()); }
+        "drag_seen" => { put("what", words("what", 200, false)?); put("onto", words("onto", 200, false)?); }
+        "type_text" => { put("text", words("text", 8000, false)?); }
+        "wait" => {}
+        _ => return Err("that action is not known".into()),
+    }
+    Ok(Value::Object(out).to_string())
 }
 
 /// Keys we know how to press. Anything else is refused.
@@ -223,6 +288,26 @@ mod tests {
         assert!(!act.contains("click") && act.contains("open |") && act.ends_with("done"));
         assert_eq!(grammar_without(None), GRAMMAR);
         assert!(grammar_without(Some(&Action::OpenApp { app: "x".into() })).contains("act ::= goto"));
+    }
+
+    #[test]
+    fn answers_from_elsewhere_are_held_to_the_same_shapes() {
+        let all = kinds(None, true, true);
+        assert_eq!(all.len(), 15, "{all:?}");
+        assert!(!kinds(None, false, true).contains(&"click_seen".to_string()));
+        assert!(!kinds(None, true, false).contains(&"click".to_string()));
+        assert!(!kinds(Some(&Action::Click { id: 1 }), false, true).contains(&"click".to_string()));
+        let ok = |t: &str| Step::parse(&tidy(t, &all).unwrap()).unwrap().action;
+        assert_eq!(ok("Sure!\n```json\n{\"seen\":\"x\",\"note\":\"n\",\"do\":\"click\",\"id\":3}\n```"), Action::Click { id: 3 });
+        // Where something is gets worked out here. The model can't slip it in.
+        assert_eq!(ok(r#"{"do":"click_seen","what":"play","times":9,"spot":[1,2,3,4]}"#), Action::ClickSeen { what: "play".into(), spot: [0; 4], times: 1 });
+        assert_eq!(ok(r#"{"do":"set_text","id":3,"text":"a\r\nb\u001b\u0000"}"#), Action::SetText { id: 3, text: "a\nb".into() });
+        for bad in ["", "no", "{", r#"{"do":"shell","cmd":"rm"}"#, r#"{"do":"click"}"#, r#"{"do":"click","id":-1}"#, r#"{"do":"choose_menu","path":["File"]}"#, r#"{"do":"done","message":""}"#, r#"{"do":"press_keys","keys":"\u0003"}"#] {
+            assert!(tidy(bad, &all).is_err(), "{bad}");
+        }
+        for k in &all {
+            assert!(!tidy(&format!("{{\"do\":\"{k}\"}}"), &all).is_err_and(|e| e.contains("not known")), "{k}");
+        }
     }
 
     #[test]

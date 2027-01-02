@@ -25,6 +25,8 @@ enum Snapshot {
             try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: "\(out)/\(name).png"))
         }
         func sample(_ set: (Engine) -> Void) -> Engine {
+            // Each picture starts from fresh settings. These are this tool's own.
+            UserDefaults.standard.removePersistentDomain(forName: ProcessInfo.processInfo.processName)
             let e = Engine()
             e.known = true
             e.models = [.init(name: "qwen3-coder:30b", path: "a", gigabytes: 18.6)]
@@ -45,6 +47,10 @@ enum Snapshot {
         state("1-type") { _ in }
         state("1-type-light", dark: false) { _ in }
         state("1-full") { $0.access = .full }
+        let far = Remote(company: "openai", model: "m", name: "Example model", sees: true)
+        func away(_ e: Engine) { e.online = true; e.cloudOnline = true; e.keyed = [.openai]; e.remotes = [.openai: [far]]; e.picked = far; e.cloudState = [.openai: "Your key works."] }
+        state("1-online", away)
+        state("1-online-typed", dark: false) { away($0); $0.goal = "Rename this file to Taxes 2026" }
         state("1-chat-light", dark: false) { $0.access = .chat; $0.goal = "What does this page say?" }
         state("2-task", working)
         state("3-plan", dark: false) { working($0); $0.question = .init(kind: .plan, text: "1. Open Finder\n2. Go to Downloads\n3. Move the invoice PDFs into Taxes") }
@@ -60,6 +66,8 @@ enum Snapshot {
         picture("7-setup", Setup(engine: sample { $0.accessibility = false }) {}.background(back), dark: false)
         picture("8-settings", Settings(engine: sample { _ in }).background(back), dark: false)
         picture("8-settings-fish", Settings(engine: sample { $0.fishy = true; $0.fishOnline = true }).background(back), dark: false)
+        picture("8-settings-online", Settings(engine: sample(away)).background(back), dark: false)
+        picture("8-settings-online-new", Settings(engine: sample { $0.online = true; $0.cloudOnline = true; $0.company = .other }).background(back), dark: false)
         picture("8-settings-smaller", Settings(engine: sample { $0.models.append(.init(name: "qwen2.5:14b-instruct", path: "b", gigabytes: 9)); $0.model = "b" }).background(back), dark: false)
     }
 }

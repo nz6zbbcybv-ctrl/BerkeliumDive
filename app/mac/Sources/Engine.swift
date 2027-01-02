@@ -59,7 +59,21 @@ final class Engine: ObservableObject {
     @Published var fishKeyed = false
     @Published var fishOnline = false
     private var fishKey = ""
-    private let fish = Fish()
+    private let fish = Helper()
+    /// Think with a company's model, which sends it the request and the screen. Off at first.
+    @Published var online = UserDefaults.standard.bool(forKey: "online") { didSet {
+        UserDefaults.standard.set(online, forKey: "online")
+        // Turning it off needs no reopening: the helper ends at once.
+        if !online { cloud.quit(); cloudOnline = false; remotes = [:]; tellOnline() }
+    } }
+    @Published var cloudOnline = false
+    @Published var company = Company(rawValue: UserDefaults.standard.string(forKey: "company") ?? "") ?? .openai { didSet { UserDefaults.standard.set(company.rawValue, forKey: "company") } }
+    @Published var keyed: Set<Company> = []
+    @Published var remotes: [Company: [Remote]] = [:]
+    @Published var cloudState: [Company: String] = [:]
+    /// The online model that was picked. Kept while online models are off.
+    @Published var picked = UserDefaults.standard.data(forKey: "picked").flatMap { try? JSONDecoder().decode(Remote.self, from: $0) }
+    private let cloud = Helper()
     @Published var side = HorizontalAlignment.center
 
     @Published var known = false
@@ -111,10 +125,11 @@ final class Engine: ObservableObject {
     /// Only called before this app locks itself offline, and only if it was turned on.
     func launchFish(helper: URL) {
         guard fishy else { return }
-        fishKey = Fish.Key.read() ?? ""
+        fishKey = Secret.fish.read() ?? ""
         fishKeyed = !fishKey.isEmpty
-        fish.heard = { event, why, text in
-            switch event {
+        fish.heard = { e in
+            let why = e["why"] as? String ?? "", text = e["text"] as? String
+            switch e["event"] as? String {
             case "valid": self.fishState = "Your key works."
             case "started": self.fishState = "Working."
             case "failed":
@@ -124,14 +139,14 @@ final class Engine: ObservableObject {
             default: break
             }
         }
-        fish.launch(helper: helper)
+        fish.launch(helper)
         fishOnline = fish.running
         tellFish()
     }
     private func tellFish() { if !fishKey.isEmpty { fish.send(["key": fishKey, "model": fishModel, "voice": fishVoice.trimmingCharacters(in: .whitespacesAndNewlines)]) } }
     func saveFishKey(_ key: String) {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Fish.Key.save(key) else { fishState = "The key couldn’t be saved in your keychain."; return }
+        guard Secret.fish.save(key) else { fishState = "The key couldn’t be saved in your keychain."; return }
         fishKey = key
         fishKeyed = !key.isEmpty
         fishState = ""
@@ -146,6 +161,78 @@ final class Engine: ObservableObject {
         speaker.stop()
         fish.send(["stop": true])
     }
+
+    // MARK: Online models
+
+    /// Only called before this app locks itself offline, and only if it was turned on.
+    func launchCloud(helper: URL) {
+        guard online else { return }
+        cloud.heard = { e in
+            let company = Company(rawValue: e["provider"] as? String ?? "") ?? .other
+            switch e["event"] as? String {
+            case "models":
+                self.remotes[company] = (e["models"] as? [[String: Any]] ?? []).compactMap { m in
+                    guard let id = m["id"] as? String else { return nil }
+                    return Remote(company: company.rawValue, model: id, name: m["name"] as? String ?? id, sees: m["sees"] as? Bool ?? false)
+                }
+                self.cloudState[company] = "Your key works."
+            case "no_models":
+                self.remotes[company] = nil
+                self.cloudState[company] = e["why"] as? String ?? ""
+            case "thought":
+                var answer = e
+                answer["event"] = nil
+                self.send("thought", answer)
+            default: break
+            }
+        }
+        cloud.launch(helper)
+        cloudOnline = cloud.running
+        for company in Company.allCases {
+            if let kept = Secret.online(company.rawValue).read(), !kept.isEmpty { tellCloud(company, kept) }
+        }
+        tellOnline()
+    }
+    /// The address of another service is kept together with its key, so the key
+    /// can't end up at a different address.
+    private func tellCloud(_ company: Company, _ kept: String) {
+        let parts = kept.split(separator: "\n", maxSplits: 1).map(String.init)
+        cloud.send(["set": company.rawValue, "key": parts.first ?? "", "address": parts.count > 1 ? parts[1] : ""])
+        if kept.isEmpty { keyed.remove(company); return }
+        keyed.insert(company)
+        cloudState[company] = "Checking the key…"
+        cloud.send(["list": company.rawValue])
+    }
+    func saveKey(_ company: Company, _ key: String, address: String = "") {
+        let key = key.components(separatedBy: .whitespacesAndNewlines).joined(), address = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kept = key.isEmpty ? "" : company == .other ? key + "\n" + address : key
+        guard Secret.online(company.rawValue).save(kept) else { cloudState[company] = "The key couldn’t be saved in your keychain."; return }
+        cloudState[company] = nil
+        remotes[company] = nil
+        tellCloud(company, kept)
+        tellOnline()
+    }
+    /// The online model in use now, if any.
+    var remote: Remote? {
+        guard online, cloudOnline, let picked, let company = Company(rawValue: picked.company), keyed.contains(company) else { return nil }
+        return picked
+    }
+    private func tellOnline() {
+        send("online", remote.map { ["provider": $0.company, "model": $0.model, "sees": $0.sees] } ?? [:])
+    }
+    func pick(_ remote: Remote?) {
+        picked = remote
+        UserDefaults.standard.set(remote.flatMap { try? JSONEncoder().encode($0) }, forKey: "picked")
+        tellOnline()
+    }
+    /// A model on this Mac, which also means no online one.
+    func pick(path: String) {
+        pick(nil)
+        guard path != model else { return }
+        model = path
+        send("choose_model", ["path": path])
+    }
+
     private func sendPace() { send("pace", ["millis": pace]) }
 
     func send(_ command: String, _ extra: [String: Any] = [:]) {
@@ -170,6 +257,9 @@ final class Engine: ObservableObject {
     func handle(_ e: [String: Any]) {
         switch e["event"] as? String {
         case "waking": waking = true
+        case "think":
+            if remote != nil, cloud.running { cloud.send(["think": e]) } else { send("thought", ["id": e["id"] ?? 0, "error": "Online models aren’t running. Reopen Berkelium Dive, or pick a model on this Mac."]) }
+        case "think_stop": cloud.send(["stop": true])
         case "step":
             waking = false
             steps.append(Step(id: (steps.last?.id ?? 0) + 1, note: e["note"] as? String ?? ""))
@@ -237,8 +327,9 @@ final class Engine: ObservableObject {
 
     // MARK: From the person
 
-    var ready: Bool { accessibility && !models.isEmpty }
-    var modelName: String { models.first { $0.path == model }?.name ?? "Choose one in Settings" }
+    var thinks: Bool { !models.isEmpty || remote != nil }
+    var ready: Bool { accessibility && thinks }
+    var modelName: String { if let remote { return remote.name }; return models.first { $0.path == model }?.name ?? "Choose one in Settings" }
 
     /// The line that says what is happening right now.
     var now: String? {
@@ -257,7 +348,8 @@ final class Engine: ObservableObject {
     func hint() {
         hinting?.invalidate()
         let text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard mode != .working, ready, text.count > 5, access == .auto || access == .full else { return }
+        // An online model is asked nothing before the request is sent.
+        guard mode != .working, ready, remote == nil, text.count > 5, access == .auto || access == .full else { return }
         hinting = .scheduledTimer(withTimeInterval: 0.22, repeats: false) { _ in
             MainActor.assumeIsolated { if self.mode != .working { self.send("hint", ["goal": text]) } }
         }

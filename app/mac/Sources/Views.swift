@@ -227,7 +227,7 @@ struct Panel: View {
                         engine.hint()
                     }
                     .accessibilityLabel("Ask Berkelium Dive")
-                AccessMenu(engine: engine)
+                HStack(spacing: pt(4)) { if !wide || engine.remote != nil { ModelMenu(engine: engine) }; AccessMenu(engine: engine) }
                 if wide {
                     RoundButton(symbol: "arrow.up", label: "Start", style: .solid) { engine.start() }
                 } else {
@@ -236,7 +236,7 @@ struct Panel: View {
             }
         }
         .padding(.leading, pt(12)).padding(.trailing, pt(10)).padding(.vertical, pt(working ? 7 : 8))
-        .frame(width: pt(wide ? 380 : 320))
+        .frame(width: pt(wide ? 380 : 340))
         .glass(20)
         .animation(still ? nil : .spring(response: 0.3, dampingFraction: 0.88), value: wide)
     }
@@ -282,6 +282,66 @@ struct AccessMenu: View {
         }
         .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
         .help(engine.access.note).accessibilityLabel("Mode: \(engine.access.name)")
+    }
+}
+
+/// Which model thinks. A cloud means that what it is told leaves this Mac.
+struct ModelMenu: View {
+    @ObservedObject var engine: Engine
+    var body: some View {
+        Menu {
+            ModelList(engine: engine)
+            Divider()
+            Button(engine.online ? "Online models…" : "Use an online model…") { engine.openSettings() }
+        } label: {
+            HStack(spacing: pt(3)) {
+                Image(systemName: engine.remote == nil ? "cpu" : "cloud").font(.system(size: pt(11), weight: .medium))
+                Image(systemName: "chevron.down").font(.system(size: pt(7), weight: .bold))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, pt(7)).frame(height: pt(22)).background(.primary.opacity(0.07), in: Capsule()).contentShape(Capsule())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        .help(engine.remote.map { "\($0.name), online" } ?? "\(engine.modelName), on this Mac").accessibilityLabel("Model: \(engine.modelName)")
+    }
+}
+
+/// Every model that can be picked now: first the ones here, then each company's.
+struct ModelList: View {
+    @ObservedObject var engine: Engine
+    private var choice: Binding<String> {
+        Binding(get: { engine.remote?.id ?? engine.model }, set: { id in
+            if let r = engine.remotes.values.joined().first(where: { $0.id == id }) { engine.pick(r) } else if id != engine.remote?.id { engine.pick(path: id) }
+        })
+    }
+    var body: some View {
+        Section("On this Mac") {
+            if engine.models.isEmpty { Text("None found") }
+            Picker("On this Mac", selection: choice) {
+                ForEach(engine.models) { Text("\($0.name)  (\($0.gigabytes, specifier: "%.0f") GB)\($0.path == engine.models.first?.path && engine.models.count > 1 ? ", recommended" : "")").tag($0.path) }
+            }.pickerStyle(.inline).labelsHidden()
+        }
+        if engine.cloudOnline, !engine.keyed.isEmpty {
+            Section("Online, with your key") {
+                // Still loading its list, or no longer on it.
+                if let now = engine.remote, !(engine.remotes[Company(rawValue: now.company) ?? .other] ?? []).contains(now) {
+                    Picker("Now", selection: choice) { Text(now.name).tag(now.id) }.pickerStyle(.inline).labelsHidden()
+                }
+                ForEach(Company.allCases.filter { !(engine.remotes[$0] ?? []).isEmpty }) { c in
+                    Menu(c.name) { company(c, engine.remotes[c] ?? []) }
+                }
+            }
+        }
+    }
+    /// A very long list, such as OpenRouter's, is split up by who made each model.
+    @ViewBuilder private func company(_ c: Company, _ all: [Remote]) -> some View {
+        if all.count > 40 {
+            let makers = Dictionary(grouping: all) { $0.model.split(separator: "/").first.map(String.init) ?? "" }
+            ForEach(makers.keys.sorted(), id: \.self) { m in Menu(m) { picker(makers[m] ?? []) } }
+        } else { picker(all) }
+    }
+    private func picker(_ all: [Remote]) -> some View {
+        Picker("Model", selection: choice) { ForEach(all) { Text($0.name).tag($0.id) } }.pickerStyle(.inline).labelsHidden()
     }
 }
 

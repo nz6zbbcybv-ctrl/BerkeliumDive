@@ -13,10 +13,13 @@ First public version, for Macs with Apple silicon.
 - Says the result aloud. Can be turned off.
 - One mode picker: Chat, Plan, Auto and Full access.
 - Can speak with Fish Audio, using your own key. Off at first, and the only part that goes online.
+- A model menu in the bar. Besides models on your Mac, it can use ones from OpenAI, Anthropic, Google, OpenRouter and services like them, with your own key. Off at first.
 - Runs Gemma 4 models.
 - Can see, click and drag in apps that draw their own buttons, with a model that can see. Off at first.
 - Finds small controls far more often, and faster: it glances at the whole window, then looks closer at the right part.
 - Works out where to drop something from what is next to it, instead of guessing at empty places.
+- Shows itself a line of small icons enlarged and numbered before choosing one, and tells apart the same icon under a left and a right viewer.
+- Checks where something it dragged really landed, moves it once if that was wrong, and says so if it still is.
 - Looks at the window while you are still asking, and looks again if it changed.
 - Gets macOS's text reader ready when sight is turned on. The first time after installing, that took longer than the app would wait.
 - Works through requests with several parts ("do this, then that") one at a time.

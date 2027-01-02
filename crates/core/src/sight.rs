@@ -146,12 +146,12 @@ impl Picture {
         Some((last * 1000 / self.w) as u16)
     }
     /// Narrows a first guess down by looking closer. `ask` finds the thing in
-    /// the part it is given.
-    fn closer<E>(&self, mut spot: Spot, looks: &[f64], mut ask: impl FnMut(&Picture) -> Result<Spot, E>) -> Result<Spot, E> {
+    /// the part it is given. Also whether no closer look is needed.
+    fn closer<E>(&self, mut spot: Spot, looks: &[f64], mut ask: impl FnMut(&Picture) -> Result<Spot, E>) -> Result<(Spot, bool), E> {
         for &share in looks {
             // Something this large is plain from the first look.
             if spot[0].abs_diff(spot[2]) > 200 && spot[1].abs_diff(spot[3]) > 200 {
-                break;
+                return Ok((spot, true));
             }
             let (part, [x, y, w, h]) = self.close(spot, share);
             let s = ask(&part)?;
@@ -160,10 +160,10 @@ impl Picture {
             // Two looks that agree are enough, unless it is tiny.
             let same = |i: usize| (before[i] + before[i + 2]).abs_diff(spot[i] + spot[i + 2]) <= 20;
             if same(0) && same(1) && spot[0].abs_diff(spot[2]) >= 20 {
-                break;
+                return Ok((spot, true));
             }
         }
-        Ok(spot)
+        Ok((spot, false))
     }
     /// The middle of a spot, and its size, in screen points.
     pub fn on_screen(&self, s: Spot) -> [f64; 4] {
@@ -174,8 +174,180 @@ impl Picture {
     }
 }
 
+/// A smaller or larger copy.
+pub fn scaled(rgb: &[u8], w: u32, h: u32, nw: u32, nh: u32) -> Vec<u8> {
+    // For each new row or column, the two old ones it lies between.
+    let lay = |old: u32, new: u32| (0..new).map(|i| {
+        let at = ((i as f32 + 0.5) * old as f32 / new as f32 - 0.5).clamp(0., (old - 1) as f32);
+        (at as usize, (at as usize + 1).min(old as usize - 1), at.fract())
+    }).collect::<Vec<_>>();
+    let (xs, w) = (lay(w, nw), w as usize);
+    let mut out = Vec::with_capacity((nw * nh * 3) as usize);
+    for (y0, y1, fy) in lay(h, nh) {
+        for &(x0, x1, fx) in &xs {
+            for c in 0..3 {
+                let at = |x: usize, y: usize| rgb[(y * w + x) * 3 + c] as f32;
+                let (top, low) = (at(x0, y0) * (1. - fx) + at(x1, y0) * fx, at(x0, y1) * (1. - fx) + at(x1, y1) * fx);
+                out.push((top * (1. - fy) + low * fy).round() as u8);
+            }
+        }
+    }
+    out
+}
+
+/// The small icons in line with a spot, side by side or one above the other.
+/// Each is its box in the picture, in pixels: left, top, right, bottom.
+struct Icons {
+    boxes: Vec<[u32; 4]>,
+    /// The one the spot is on.
+    at: usize,
+    /// About how large they are.
+    size: u32,
+}
+
+impl Picture {
+    fn icons(&self, spot: Spot) -> Option<Icons> {
+        let small = |a: u16, b: u16| a.abs_diff(b) <= 35;
+        if !(small(spot[0], spot[2]) && small(spot[1], spot[3])) {
+            return None;
+        }
+        let [t, l, b, r] = self.pixels(spot);
+        let size = (b - t).max(r - l).max(self.w / 110);
+        [false, true].into_iter().filter_map(|down| {
+            let (mid, along, full, across) = if down { ((l + r) / 2, (t + b) / 2, self.h, self.w) } else { ((t + b) / 2, (l + r) / 2, self.w, self.h) };
+            let half = size * 7 / 10 + 1;
+            let (from, to) = (mid.saturating_sub(half), (mid + half).min(across - 1));
+            let light = |i: u32, j: u32| if down { self.light(j, i) } else { self.light(i, j) };
+            // What lies behind is even from side to side. Anything drawn on it isn't.
+            let ink = |i: u32| {
+                let (low, high) = (from..=to).fold((i32::MAX, 0), |(a, z), j| (a.min(light(i, j)), z.max(light(i, j))));
+                high - low > 36
+            };
+            let (gap, mut runs) = ((size / 4).max(2), Vec::<[u32; 2]>::new());
+            for i in (0..full).filter(|&i| ink(i)) {
+                match runs.last_mut() {
+                    Some(last) if i - last[1] <= gap => last[1] = i,
+                    _ => runs.push([i, i]),
+                }
+            }
+            // Longer ones are words, and shorter ones are specks.
+            runs.retain(|r| (size / 4..=size * 2 + 4).contains(&(r[1] - r[0] + 1)));
+            let at = runs.iter().position(|r| (r[0].saturating_sub(size / 3)..=r[1] + size / 3).contains(&along))?;
+            let boxes: Vec<_> = runs.iter().map(|r| if down { [from, r[0], to, r[1]] } else { [r[0], from, r[1], to] }).collect();
+            (boxes.len() >= 3).then_some(Icons { boxes, at, size })
+        }).max_by_key(|i| i.boxes.iter().filter(|b| {
+            let c = i.boxes[i.at];
+            b[0].abs_diff(c[0]).max(b[1].abs_diff(c[1])) <= size * 8
+        }).count())
+    }
+    /// Each of these icons enlarged and numbered.
+    fn sheet(&self, boxes: &[[u32; 4]]) -> Picture {
+        const CELL: u32 = 96;
+        let across = (boxes.len() as u32).min(8);
+        let (wide, high) = (across * CELL, (boxes.len() as u32).div_ceil(across) * (CELL + 20));
+        let mut rgb = vec![40u8; (wide * high * 3) as usize];
+        let mut put = |x: u32, y: u32, c: [u8; 3]| if x < wide && y < high {
+            let i = ((y * wide + x) * 3) as usize;
+            rgb[i..i + 3].copy_from_slice(&c);
+        };
+        for (n, b) in (0..).zip(boxes) {
+            let (x0, y0) = (n % across * CELL, n / across * (CELL + 20));
+            let part = self.square(*b, 5, CELL - 12);
+            for (i, c) in (0..).zip(part.chunks(3)) {
+                put(x0 + 6 + i % (CELL - 12), y0 + 26 + i / (CELL - 12), [c[0], c[1], c[2]]);
+            }
+            number(n + 1, x0 + 38, y0 + 3, 4, &mut put);
+        }
+        Picture { w: wide, h: high, rgb: Arc::new(rgb), at: self.at, detail: CLOSE }
+    }
+    /// An icon with a little around it, as a square of this size.
+    fn square(&self, b: [u32; 4], around: u32, size: u32) -> Vec<u8> {
+        let side = ((b[2] - b[0]).max(b[3] - b[1]) + around).min(self.w).min(self.h);
+        let corner = |from: u32, to: u32, full: u32| ((from + to) / 2).saturating_sub(side / 2).min(full - side);
+        scaled(&self.cut(corner(b[0], b[2], self.w), corner(b[1], b[3], self.h), side, side), side, side, size, size)
+    }
+    /// How alike two icons are, from -1 to 1.
+    fn alike(&self, a: [u32; 4], b: [u32; 4]) -> f64 {
+        let side = (a[2] - a[0]).max(b[2] - b[0]).max(a[3] - a[1]).max(b[3] - b[1]);
+        let drawn = |m: [u32; 4], dx: i64, dy: i64| -> Vec<f64> {
+            let (x, y) = (((m[0] + m[2]) / 2) as i64 + dx - side as i64 / 2, ((m[1] + m[3]) / 2) as i64 + dy - side as i64 / 2);
+            let all: Vec<f64> = (0..side * side).map(|i| {
+                let at = |v: i64, full: u32| v.clamp(0, full as i64 - 1) as u32;
+                self.light(at(x + (i % side) as i64, self.w), at(y + (i / side) as i64, self.h)) as f64
+            }).collect();
+            let mean = all.iter().sum::<f64>() / all.len() as f64;
+            all.iter().map(|v| v - mean).collect()
+        };
+        let long = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-6);
+        let first = drawn(a, 0, 0);
+        // They need not sit on exactly the same pixels.
+        (-1..=1).flat_map(|dx| (-1..=1).map(move |dy| (dx, dy))).map(|(dx, dy)| {
+            let second = drawn(b, dx, dy);
+            first.iter().zip(&second).map(|(p, q)| p * q).sum::<f64>() / long(&first) / long(&second)
+        }).fold(-1., f64::max)
+    }
+}
+
+/// Which of two sides the person meant by "under the right viewer". Not by
+/// "the right arrow" or "to the right of it".
+fn side(what: &str) -> Option<bool> {
+    let words: Vec<String> = what.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
+    let said = |side: &str| words.iter().enumerate().any(|(i, w)| w == side && !words.get(i + 1).is_some_and(|n| ["arrow", "arrows", "pointing", "facing", "of", "chevron", "triangle", "click"].contains(&n.as_str())));
+    match (said("left"), said("right")) {
+        (true, false) => Some(false),
+        (false, true) => Some(true),
+        _ => None,
+    }
+}
+
+/// Draws a number, white on pink, from dots three wide and five high.
+fn number(n: u32, x: u32, y: u32, dot: u32, put: &mut impl FnMut(u32, u32, [u8; 3])) {
+    const DIGITS: [u16; 10] = [0b111_101_101_101_111, 0b010_110_010_010_111, 0b111_001_111_100_111, 0b111_001_111_001_111, 0b101_101_111_001_001, 0b111_100_111_001_111, 0b111_100_111_101_111, 0b111_001_001_001_001, 0b111_101_111_101_111, 0b111_101_111_001_111];
+    for (k, d) in n.to_string().bytes().enumerate() {
+        let bits = DIGITS[(d - b'0') as usize];
+        for i in 0..15 {
+            if bits >> (14 - i) & 1 == 1 {
+                for a in 0..dot { for b in 0..dot { put(x + (k as u32 * 4 + i % 3) * dot + a, y + i / 3 * dot + b, [255, 255, 255]) } }
+            }
+        }
+    }
+}
+
+const WHICH: &str = r#"root ::= "{\"number\":" ("0" | [1-9] [0-9]?) "}""#;
+
+/// Small icons next to each other are easily mixed up. So the ones near the
+/// first guess are shown enlarged, and the model says which it is.
+fn which(planner: &mut dyn crate::agent::Planner, picture: &Picture, asked: &str, what: &str, icons: &Icons) -> Result<Option<Spot>, String> {
+    let here = icons.boxes[icons.at];
+    let far = |b: &[u32; 4]| (b[0].abs_diff(here[0]) as f64 / picture.w as f64).max(b[1].abs_diff(here[1]) as f64 / picture.h as f64);
+    let near: Vec<[u32; 4]> = icons.boxes.iter().filter(|b| far(b) < 0.18).copied().collect();
+    // Buttons that belong together stand together, so those come first.
+    let apart = |a: &[u32; 4], b: &[u32; 4]| b[0].saturating_sub(a[2]).max(b[1].saturating_sub(a[3])) > icons.size * 2;
+    let group = near.chunk_by(|a, b| !apart(a, b)).find(|g| g.contains(&here)).unwrap_or_default().to_vec();
+    let mut found = None;
+    let wider = near.len() > group.len();
+    for some in [Some(group), wider.then_some(near)].into_iter().flatten().filter(|s| s.len() > 1) {
+        planner.show(Some(&picture.sheet(&some)), true);
+        let count = some.len();
+        let reply = planner.write("You look at pictures of buttons and pick out the right one.", &format!("These are {count} buttons of an app, cut out, enlarged and numbered from 1 to {count}. The person said: \"{}\". For this step they need: {}. Which button is it? Go by the shape of each. Reply with only JSON: {{\"number\":N}}, or 0 if none of them is.", crate::screen::clean(asked, 300), crate::screen::clean(what, 110)), WHICH)?;
+        let n: usize = reply.split(|c: char| !c.is_ascii_digit()).find(|t| !t.is_empty()).and_then(|t| t.parse().ok()).unwrap_or(0);
+        found = n.checked_sub(1).and_then(|n| some.get(n)).copied();
+        if found.is_some() {
+            break;
+        }
+    }
+    let Some(mut b) = found else { return Ok(None) };
+    // The same icon can be there twice, for a left and a right side.
+    if let Some(right) = side(what).or_else(|| side(asked)) {
+        let twins = icons.boxes.iter().filter(|t| picture.alike(b, **t) > 0.9);
+        b = if right { twins.max_by_key(|t| t[0]) } else { twins.min_by_key(|t| t[0]) }.copied().unwrap_or(b);
+    }
+    let f = |v: u32, full: u32| (v * 1000 / full) as u16;
+    Ok(Some([f(b[1], picture.h), f(b[0], picture.w), f(b[3] + 1, picture.h), f(b[2] + 1, picture.w)]))
+}
+
 pub fn find(what: &str) -> String {
-    format!("This is a picture of an app's window. Find: {}. Reply with only JSON: {{\"box_2d\":[ymin,xmin,ymax,xmax]}}, each from 0 to 1000 across the picture.", crate::screen::clean(what, 90))
+    format!("This is a picture of an app's window. Find: {}. Reply with only JSON: {{\"box_2d\":[ymin,xmin,ymax,xmax]}}, each from 0 to 1000 across the picture.", crate::screen::clean(what, 110))
 }
 /// The answer begins like this, so the model needn't spend time writing it.
 pub const OPEN: &str = "{\"box_2d\":[";
@@ -189,7 +361,7 @@ pub fn spot(reply: &str) -> Option<Spot> {
 /// Finds a thing in the window, and where to drop it. The whole window is still
 /// in the model's memory at first, so both first guesses are made before looking
 /// closer at either.
-pub fn locate(planner: &mut dyn crate::agent::Planner, system: &str, picture: &Picture, what: &str, onto: Option<&str>) -> Result<(Spot, Spot), String> {
+pub fn locate(planner: &mut dyn crate::agent::Planner, system: &str, picture: &Picture, asked: &str, what: &str, onto: Option<&str>) -> Result<(Spot, Spot), String> {
     let mut ask = |what: &str, part: &Picture| {
         planner.show(Some(part), true);
         spot(&planner.point(system, &find(what))?).ok_or_else(|| format!("I couldn’t find {what}."))
@@ -197,11 +369,29 @@ pub fn locate(planner: &mut dyn crate::agent::Planner, system: &str, picture: &P
     let place = onto.map(Place::new);
     let thing = ask(what, picture)?;
     let near = place.as_ref().map(|p| ask(&p.by, picture)).transpose()?;
-    let thing = picture.closer(thing, &CLOSER, |part| ask(what, part))?;
-    let (Some(place), Some(near)) = (place, near) else { return Ok((thing, [0; 4])) };
-    let looks = if place.side == Side::Itself { &CLOSER[..] } else { &CLOSER[..1] };
-    let near = picture.closer(near, looks, |part| ask(&place.by, part))?;
-    Ok((thing, place.drop(picture, near)))
+    let (mut thing, sure) = picture.closer(thing, &CLOSER[..1], |part| ask(what, part))?;
+    let icons = picture.icons(thing);
+    if icons.is_none() && !sure {
+        thing = picture.closer(thing, &CLOSER[1..], |part| ask(what, part))?.0;
+    }
+    let drop = match (place, near) {
+        (Some(place), Some(near)) => {
+            let looks = if place.side == Side::Itself { &CLOSER[..] } else { &CLOSER[..1] };
+            let near = picture.closer(near, looks, |part| ask(&place.by, part))?.0;
+            place.drop(picture, near)
+        }
+        _ => [0; 4],
+    };
+    if let Some(icons) = icons {
+        thing = match which(planner, picture, asked, what, &icons)? {
+            Some(found) => found,
+            None => picture.closer(thing, &CLOSER[1..], |part| {
+                planner.show(Some(part), true);
+                spot(&planner.point(system, &find(what))?).ok_or_else(|| format!("I couldn’t find {what}."))
+            })?.0,
+        };
+    }
+    Ok((thing, drop))
 }
 
 /// Models find things, but not empty places: asked for the start of a track,
@@ -287,6 +477,105 @@ impl Place {
     }
 }
 
+/// Where something that was dragged ended up.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Landing {
+    /// Nothing changed in the row it was dropped in.
+    Nowhere,
+    Right,
+    /// Somewhere else: what is wrong, where it is now, and where it should be
+    /// if that is certain enough to move it there.
+    Off { how: String, now: Spot, to: Option<Spot> },
+}
+
+/// Compares the window before and after. What is new in the row it was dropped
+/// in is what was dropped.
+pub fn landed(before: &Picture, after: &Picture, onto: &str, to: Spot) -> Landing {
+    if (before.w, before.h) != (after.w, after.h) {
+        return Landing::Nowhere;
+    }
+    let size = (before.w / 300).max(2);
+    let (cols, rows) = ((before.w / size) as usize, (before.h / size) as usize);
+    let differs = |c: usize, r: usize| {
+        let (x, y) = (c as u32 * size, r as u32 * size);
+        let off = (0..size * size).filter(|i| (before.light(x + i % size, y + i / size) - after.light(x + i % size, y + i / size)).abs() > 20).count();
+        off as u32 * 3 > size * size
+    };
+    let mut open: Vec<bool> = (0..rows * cols).map(|i| differs(i % cols, i / cols)).collect();
+    let (row_top, row_low) = (to[0].min(to[2]), to[0].max(to[2]));
+    let thousandths = |cell: usize, full: u32| ((cell as u32 * size * 1000) / full).min(1000) as u16;
+    let mut best: Option<(usize, Spot)> = None;
+    for start in 0..open.len() {
+        if !open[start] {
+            continue;
+        }
+        open[start] = false;
+        let (mut heap, mut count, mut b) = (vec![start], 0, [rows, cols, 0, 0]);
+        while let Some(i) = heap.pop() {
+            let (r, c) = (i / cols, i % cols);
+            count += 1;
+            b = [b[0].min(r), b[1].min(c), b[2].max(r + 1), b[3].max(c + 1)];
+            for rr in r.saturating_sub(2)..(r + 3).min(rows) {
+                for cc in c.saturating_sub(2)..(c + 3).min(cols) {
+                    if std::mem::take(&mut open[rr * cols + cc]) {
+                        heap.push(rr * cols + cc);
+                    }
+                }
+            }
+        }
+        let spot = [thousandths(b[0], before.h), thousandths(b[1], before.w), thousandths(b[2], before.h), thousandths(b[3], before.w)];
+        let (mid, tall, wide) = ((spot[0] + spot[2]) / 2, spot[2] - spot[0], spot[3] - spot[1]);
+        // A line that moved, such as a cursor in a film, is not a thing.
+        let in_row = mid + 15 >= row_top && mid <= row_low + 15;
+        if in_row && count >= 9 && tall >= 7 && wide >= 6 && (tall >= 15 || wide >= 20) && best.as_ref().is_none_or(|(n, _)| count > *n) {
+            best = Some((count, spot));
+        }
+    }
+    let Some((_, now)) = best else { return Landing::Nowhere };
+    let (place, aim) = (Place::new(onto), (to[1] + to[3]) / 2);
+    let inside = now[1] <= to[1].max(to[3]) + 20 && to[1].min(to[3]) <= now[3] + 20;
+    // Where its left end belongs. `drop` aims a little past that.
+    let left = match place.side {
+        Side::Row => aim.saturating_sub(12),
+        Side::After => aim.saturating_sub(15),
+        _ if inside => return Landing::Right,
+        _ => aim,
+    };
+    let off = now[1] as i32 - left as i32;
+    if off.abs() <= 35 {
+        return Landing::Right;
+    }
+    let how = format!("about {}% of the window’s width too far {}", (off.abs() + 5) / 10, if off > 0 { "right" } else { "left" });
+    let (wide, tall) = (now[3] - now[1], now[2] - now[0]);
+    // Only for the two places whose left end is known, and only if there is room.
+    let sure = matches!(place.side, Side::Row | Side::After) && left + wide <= 1000 && wide >= 10 && tall >= 15;
+    Landing::Off { how, now, to: sure.then_some([now[0], left, now[2], left + wide]) }
+}
+
+/// Whether what was at one spot is at another now, or very near it.
+pub fn went(before: &Picture, from: Spot, after: &Picture, to: Spot) -> bool {
+    if (before.w, before.h) != (after.w, after.h) {
+        return false;
+    }
+    let ([t, l, b, r], [t2, l2, ..]) = (before.pixels(from), after.pixels(to));
+    let near = (before.w / 30) as i32;
+    let step = ((r - l) / 40).max(1) as usize;
+    (-near..=near).any(|dx| {
+        let (mut all, mut off) = (0, 0);
+        for y in (0..=b - t).step_by(step) {
+            for x in (0..=r - l).step_by(step) {
+                let at = l2 as i32 + x as i32 + dx;
+                if at < 0 || at >= after.w as i32 || t2 + y >= after.h {
+                    continue;
+                }
+                all += 1;
+                off += i32::from((before.light(l + x, t + y) - after.light(at as u32, t2 + y)).abs() > 30);
+            }
+        }
+        all > 0 && off * 4 < all
+    })
+}
+
 /// A wider look at a spot: at least a sixth of the window each way.
 pub fn around(s: Spot) -> Spot {
     let wide = |a: u16, b: u16| {
@@ -340,7 +629,7 @@ mod tests {
                 let (x, y) = (i % part.w, i / part.w);
                 Ok([y * 1000 / part.h, x * 1000 / part.w, (y + 2) * 1000 / part.h, (x + 2) * 1000 / part.w].map(|v| v as u16))
             }).unwrap();
-            let at = p.on_screen(near);
+            let at = p.on_screen(near.0);
             assert!((at[0] + at[2] / 2. - dx as f64 - 1.).abs() < 1. && (at[1] + at[3] / 2. - dy as f64 - 1.).abs() < 1., "{dx} {dy}: {at:?}");
         }
         assert!(Picture::new(2, 2, vec![0; 5], [0.; 4]).is_none());
@@ -377,5 +666,62 @@ mod tests {
             Place { by: "".into(), side: Side::Row }.drop(&p, edge);
             Place { by: "".into(), side: Side::After }.drop(&p, edge);
         }
+    }
+    #[test]
+    fn says_where_something_landed() {
+        let mut before = vec![40u8; 1000 * 500 * 3];
+        let paint = |v: &mut Vec<u8>, l: usize, r: usize, t: usize, b: usize, light: u8| for y in t..b { for x in l..r { v[(y * 1000 + x) * 3..][..3].fill(light) } };
+        paint(&mut before, 0, 100, 300, 350, 70);
+        let p = |v: &Vec<u8>| Picture::new(1000, 500, v.clone(), [0., 0., 1000., 500.]).unwrap();
+        // Dropped for the start of a row that begins at 100.
+        let (to, onto) = ([600, 109, 700, 115], "the start of the Video 1 track");
+        let after = |l: usize, t: usize| { let mut v = before.clone(); paint(&mut v, l, l + 120, t, t + 50, 200); paint(&mut v, 700, 990, 20, 200, 90); p(&v) };
+        assert_eq!(landed(&p(&before), &p(&before), onto, to), Landing::Nowhere);
+        assert_eq!(landed(&p(&before), &after(102, 300), onto, to), Landing::Right);
+        let Landing::Off { how, now, to: Some(home) } = landed(&p(&before), &after(400, 300), onto, to) else { panic!() };
+        assert!(how.contains("30%") && how.contains("right"), "{how}");
+        assert!(now[1].abs_diff(400) < 5 && now[3].abs_diff(520) < 5 && home[1].abs_diff(100) < 5, "{now:?} {home:?}");
+        // Something new elsewhere is not it.
+        assert_eq!(landed(&p(&before), &after(400, 100), onto, to), Landing::Nowhere);
+        // A place without a start only has to be hit.
+        assert_eq!(landed(&p(&before), &after(300, 300), "the empty timeline", [500, 100, 900, 900]), Landing::Right);
+        assert!(went(&after(400, 300), now, &after(104, 300), home));
+        assert!(!went(&after(400, 300), now, &after(400, 300), home));
+    }
+
+    #[test]
+    fn left_and_right_in_words() {
+        for (w, s) in [("the play button under the right viewer", Some(true)), ("play on the left", Some(false)), ("the right arrow button", None), ("the icon to the right of play", None), ("the right-pointing triangle under the left viewer", Some(false)), ("the gear", None)] {
+            assert_eq!(side(w), s, "{w}");
+        }
+    }
+
+    #[test]
+    fn small_icons_in_a_line_are_found_and_twins_go_by_side() {
+        // Squares and hollow squares, the same on the left and on the right.
+        let mut rgb = vec![30u8; 1000 * 600 * 3];
+        for (n, x0) in [100, 120, 140, 700, 720, 740].into_iter().enumerate() {
+            for y in 300..312 { for x in x0..x0 + 12 {
+                if n % 3 != 1 || y < 303 || y > 308 { rgb[(y * 1000 + x) * 3..][..3].fill(220) }
+                if n % 3 == 2 && x < x0 + 6 { rgb[(y * 1000 + x) * 3..][..3].fill(30) }
+            } }
+        }
+        let p = Picture::new(1000, 600, rgb, [0., 0., 1000., 600.]).unwrap();
+        let icons = p.icons([501, 121, 519, 131]).unwrap();
+        assert_eq!((icons.boxes.len(), icons.at), (6, 1));
+        assert!(p.alike(icons.boxes[1], icons.boxes[4]) > 0.95 && p.alike(icons.boxes[0], icons.boxes[1]) < 0.9);
+        assert!(p.icons([100, 100, 110, 110]).is_none() && p.icons([400, 100, 600, 300]).is_none());
+        struct Says(&'static str, usize);
+        impl crate::agent::Planner for Says {
+            fn plan(&mut self, _: &str, _: &str, _: Option<&crate::Action>) -> Result<String, String> { unreachable!() }
+            fn write(&mut self, _: &str, _: &str, _: &str) -> Result<String, String> { self.1 += 1; Ok(self.0.into()) }
+        }
+        let middle = |s: Option<Spot>| s.map(|s| (s[1] + s[3]) / 2);
+        let ask = |answer, asked: &str, what: &str| { let mut m = Says(answer, 0); (middle(which(&mut m, &p, asked, what, &icons).unwrap()), m.1) };
+        assert_eq!(ask("{\"number\":2}", "x", "the hollow one"), (Some(126), 1));
+        assert_eq!(ask("{\"number\":2}", "x", "the hollow one under the right viewer"), (Some(726), 1));
+        // The person's words count when the model left the side out.
+        assert_eq!(ask("{\"number\":1}", "press the one on the right", "the square"), (Some(706), 1));
+        assert_eq!(ask("{\"number\":0}", "x", "a boat"), (None, 1));
     }
 }

@@ -37,6 +37,10 @@ pub trait Planner {
     /// The picture that goes with what is asked next, until told otherwise.
     /// `listed` is whether the screen also has numbered controls.
     fn show(&mut self, _: Option<&crate::sight::Picture>, _listed: bool) {}
+    /// What it is told leaves this computer.
+    fn away(&self) -> bool {
+        false
+    }
     /// Says where something is in the picture, as `sight::BOX`.
     fn point(&mut self, system: &str, user: &str) -> Result<String, String> {
         self.write(system, user, crate::sight::BOX)
@@ -115,11 +119,16 @@ impl Agent<'_> {
         outcome
     }
 
+    /// What a password app shows is never sent to a model elsewhere.
+    fn withheld(&self, screen: &Screen) -> bool {
+        self.planner.away() && crate::risk::keeps_passwords(&screen.app_id)
+    }
+
     fn begin(&mut self, goal: &str) -> Result<Outcome, String> {
         match self.mode {
             Mode::Chat => {
                 // Talking still works where the screen can't be read.
-                let screen = self.desktop.look().ok();
+                let screen = self.desktop.look().ok().filter(|s| !self.withheld(s));
                 self.planner.show(screen.as_ref().and_then(|s| s.picture.as_ref()), true);
                 let said = self.planner.write(mode::CHAT, &mode::chat(goal, self.past, screen.as_ref()), mode::TEXT)?.trim().to_string();
                 if self.session.stopped() {
@@ -133,6 +142,9 @@ impl Agent<'_> {
             }
             Mode::Plan => {
                 let screen = self.desktop.look()?;
+                if self.withheld(&screen) {
+                    return Err(withheld(&screen));
+                }
                 self.planner.show(screen.picture.as_ref(), true);
                 let steps = mode::steps(&self.planner.write(mode::PLAN, &mode::plan(goal, &screen), mode::LIST)?);
                 if steps.is_empty() {
@@ -188,6 +200,12 @@ impl Agent<'_> {
         let mut note_last = String::new();
         let mut menus_of: Option<String> = None;
         let mut offers: Vec<String> = Vec::new();
+        // Something dropped in the wrong place is moved once: how it was wrong,
+        // and the step that puts it right.
+        let mut moving: Option<String> = None;
+        let mut next: Option<Step> = None;
+        // What the person has to hear at the end, whatever else is said.
+        let mut amiss: Vec<String> = Vec::new();
 
         if let Some(app) = open_only(goal) {
             // No need to think about this one, or to load a model for it.
@@ -209,30 +227,58 @@ impl Agent<'_> {
                 return Ok(Outcome::Stopped);
             }
             let screen = self.desktop.look()?;
+            if self.withheld(&screen) {
+                return Err(withheld(&screen));
+            }
             // Finish the last line of history with what that step did.
             if let (Some(what), Some((_, before))) = (pending.take(), &last) {
                 let act = last.as_ref().map(|l| &l.0);
                 // Whether a drag worked is easy to miss in a picture of the whole
-                // window, so look closely at where it was dropped.
-                if let (Some(Action::DragSeen { to, .. }), Some(old), Some(new)) = (act, &before.picture, &screen.picture) {
-                    let near = crate::sight::around(*to);
-                    if old.unlike(new, near) < 0.01 {
-                        history.push(format!("{what}: nothing changed where it was dropped. Try a different place, or a menu or button instead"));
-                    } else {
-                        let (thing, place) = match act { Some(Action::DragSeen { what, onto, .. }) => (clean(what, 90), clean(onto, 90)), _ => Default::default() };
-                        // A change right where it was dropped is better evidence
-                        // than the model's opinion, which was often wrong.
-                        self.log.write("checked", (&what, "changed where it was dropped"));
-                        {
-                            // Dragging again would make a second one.
-                            if at + 1 < all.len() {
-                                history.push(format!("Part done: {}", clean(&all[at], 200)));
-                                (at, tried, menus_of) = (at + 1, 0, None);
-                            } else if all[at].to_lowercase().split_whitespace().next().is_some_and(|w| ["drag", "put", "add", "place", "move", "drop"].contains(&w)) {
-                                return Ok(Outcome::Done { message: format!("I dragged {thing} to {place}, and something changed there. Have a quick look to check it’s where you want it.") });
-                            } else {
-                                history.push(format!("{what}: it worked, it is there now. Don't drag it again"));
+                // window, and a model's opinion of it was often wrong. So look at
+                // what changed, and where.
+                if let (Some(Action::DragSeen { what: thing, onto, spot, to }), Some(old), Some(new)) = (act, &before.picture, &screen.picture) {
+                    use crate::sight::{landed, went, Landing};
+                    let (thing, place) = (clean(thing, 90), clean(onto, 90));
+                    let landing = match &moving {
+                        // It was put right. Is it there now?
+                        Some(how) => if went(old, *spot, new, *to) { Landing::Right } else { Landing::Off { how: how.clone(), now: *spot, to: None } },
+                        None => landed(old, new, onto, *to),
+                    };
+                    self.log.write("checked", (&what, format!("{landing:?}")));
+                    let put_right = moving.take().is_some();
+                    let found = match landing {
+                        Landing::Nowhere => {
+                            history.push(format!("{what}: nothing changed where it was dropped. Try a different place, or a menu or button instead"));
+                            last = None;
+                            continue;
+                        }
+                        // Moved once, by exactly as much as it is off. Dragging it
+                        // from the start again would make a second one.
+                        Landing::Off { how, now, to: Some(home) } => {
+                            moving = Some(how);
+                            next = Some(Step { note: "Move it to the right place".into(), action: Action::DragSeen { what: thing.clone(), onto: place.clone(), spot: now, to: home } });
+                            None
+                        }
+                        Landing::Off { how, .. } => Some(Some(how)),
+                        Landing::Right => Some(None),
+                    };
+                    if let Some(off) = found {
+                        let said = match &off {
+                            None if put_right => format!("I dragged {thing} to {place}. It first landed in the wrong place, so I moved it, and I checked that it’s there now."),
+                            None => format!("I dragged {thing} to {place}, and I checked that it landed there."),
+                            Some(how) => format!("I dragged {thing} to {place}, but it landed {how}. Please move it yourself."),
+                        };
+                        if at + 1 < all.len() {
+                            history.push(format!("Part done: {}", clean(&all[at], 200)));
+                            (at, tried, menus_of) = (at + 1, 0, None);
+                            if off.is_some() {
+                                amiss.push(said);
                             }
+                        } else if off.is_some() || all[at].to_lowercase().split_whitespace().next().is_some_and(|w| ["drag", "put", "add", "place", "move", "drop"].contains(&w)) {
+                            amiss.push(said);
+                            return Ok(Outcome::Done { message: amiss.join(" ") });
+                        } else {
+                            history.push(format!("{what}: it worked, it is there now. Don't drag it again"));
                         }
                     }
                     last = None;
@@ -258,27 +304,34 @@ impl Agent<'_> {
                 offers = prompt::fitting(&all[at.min(all.len() - 1)], &self.desktop.menu_items());
                 menus_of = Some(screen.app_id.clone());
             }
-            self.session.event(Event::Thinking);
-            let mut asked_now = prompt::with_menus(prompt::user(goal, &history, &screen), &offers);
-            if all.len() > 1 {
-                asked_now = prompt::with_part(asked_now, &all[..at], &all[at]);
-            }
-            self.planner.show(screen.picture.as_ref(), !screen.elements.is_empty());
-            let reply = self.planner.plan(&prompt::system(&screen), &asked_now, not.take().as_ref())?;
-            let mut step = Step::parse(&reply)?;
-            aim(&mut step.action, &screen);
-            mean(&mut step, &screen);
-            // First what to press, then where it is. Asked together, small
-            // icons were often missed. The picture is still in memory, so the
-            // second question is quick.
-            if let Some(picture) = &screen.picture {
-                let system = prompt::system(&screen);
-                match &mut step.action {
-                    Action::ClickSeen { what, spot, .. } => *spot = crate::sight::locate(self.planner, &system, picture, what, None)?.0,
-                    Action::DragSeen { what, onto, spot, to } => (*spot, *to) = crate::sight::locate(self.planner, &system, picture, what, Some(onto))?,
-                    _ => {}
+            let mut step = if let Some(step) = next.take() { step } else {
+                if let Some(how) = moving.take() {
+                    amiss.push(format!("Something I dragged landed {how}, and I couldn’t move it. Please check it."));
                 }
-            }
+                self.session.event(Event::Thinking);
+                let mut asked_now = prompt::with_menus(prompt::user(goal, &history, &screen), &offers);
+                if all.len() > 1 {
+                    asked_now = prompt::with_part(asked_now, &all[..at], &all[at]);
+                }
+                self.planner.show(screen.picture.as_ref(), !screen.elements.is_empty());
+                let reply = self.planner.plan(&prompt::system(&screen), &asked_now, not.take().as_ref())?;
+                let mut step = Step::parse(&reply)?;
+                aim(&mut step.action, &screen);
+                mean(&mut step, &screen);
+                // First what to press, then where it is. Asked together, small
+                // icons were often missed. The picture is still in memory, so the
+                // second question is quick.
+                if let Some(picture) = &screen.picture {
+                    let system = prompt::system(&screen);
+                    let asked = &all[at.min(all.len() - 1)];
+                    match &mut step.action {
+                        Action::ClickSeen { what, spot, .. } => *spot = crate::sight::locate(self.planner, &system, picture, asked, what, None)?.0,
+                        Action::DragSeen { what, onto, spot, to } => (*spot, *to) = crate::sight::locate(self.planner, &system, picture, asked, what, Some(onto))?,
+                        _ => {}
+                    }
+                }
+                step
+            };
             // Asked to save, wrote something, and says it is finished without
             // having saved. The next step is not in doubt.
             let over = matches!(step.action, Action::Done { .. }) || already(&step.action, &screen);
@@ -373,9 +426,9 @@ impl Agent<'_> {
                     continue;
                 }
                 Action::Done { message } if !saved && wants_saving(goal) => {
-                    return Ok(Outcome::Done { message: format!("{message} I haven’t saved it, though.") });
+                    return Ok(Outcome::Done { message: with(&amiss, format!("{message} I haven’t saved it, though.")) });
                 }
-                Action::Done { message } => return Ok(Outcome::Done { message: message.clone() }),
+                Action::Done { message } => return Ok(Outcome::Done { message: with(&amiss, message.clone()) }),
                 // Small models ask what the screen already tells them.
                 Action::AskUser { .. } if !asked && history.len() == start => {
                     asked = true;
@@ -553,6 +606,14 @@ impl Agent<'_> {
         }
         Err(format!("I stopped after {} steps without finishing.", self.max_steps))
     }
+}
+
+fn with(amiss: &[String], message: String) -> String {
+    if amiss.is_empty() { message } else { format!("{message} But: {}", amiss.join(" ")) }
+}
+
+fn withheld(screen: &Screen) -> String {
+    format!("{} is in front, and I never send what a password app shows to an online model. Switch to another app, or choose a model on this Mac.", screen.app)
 }
 
 /// Why this text can't be typed, if it contains a detail from nowhere.
@@ -1009,6 +1070,105 @@ mod tests {
         let (mut d, mut p) = (mail(), Person { stop_after_thinking: true, ..Default::default() });
         assert_eq!(run(&mut d, &mut p, &[TYPE]).0, Outcome::Stopped);
         assert!(d.did.is_empty());
+    }
+
+    /// A film editor that puts a new clip somewhere else than asked.
+    struct Editor {
+        clip: Option<u32>,
+        lands: u32,
+        /// Won't let a clip be moved.
+        stiff: bool,
+        drags: Vec<(Spot, Spot)>,
+    }
+    use crate::sight::Spot;
+    impl Desktop for Editor {
+        fn look(&mut self) -> Result<Screen, String> {
+            let mut rgb = vec![40u8; 1000 * 500 * 3];
+            let mut paint = |l: u32, r: u32, t: u32, b: u32, light: u8| for y in t..b { for x in l..r { rgb[((y * 1000 + x) * 3) as usize..][..3].fill(light) } };
+            paint(0, 100, 280, 370, 70);
+            if let Some(x) = self.clip { paint(x, x + 120, 300, 350, 200) }
+            Ok(Screen { app: "Cutter".into(), app_id: "com.example.cutter".into(), window: "Film".into(), picture: crate::Picture::new(1000, 500, rgb, [0., 0., 1000., 500.]), ..Default::default() })
+        }
+        fn act(&mut self, a: &Action, _: &Screen) -> Result<(), String> {
+            if let Action::DragSeen { spot, to, .. } = a {
+                self.drags.push((*spot, *to));
+                match self.clip {
+                    None => self.clip = Some(self.lands),
+                    Some(x) if !self.stiff => self.clip = Some((x as i32 + ((to[1] + to[3]) as i32 - (spot[1] + spot[3]) as i32) / 2) as u32),
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn taken_over(&mut self) -> bool { false }
+        fn resume(&mut self) {}
+        fn settle(&mut self) {}
+    }
+    struct Cutter(VecDeque<&'static str>, Option<crate::Picture>);
+    impl Planner for Cutter {
+        fn plan(&mut self, _: &str, _: &str, _: Option<&Action>) -> Result<String, String> {
+            self.0.pop_front().map(Into::into).ok_or("script ended".into())
+        }
+        fn point(&mut self, _: &str, user: &str) -> Result<String, String> {
+            // The label is the lighter part, wherever this picture was cut from.
+            let p = self.1.as_ref().unwrap();
+            let at: Vec<u32> = (0..p.w * p.h).filter(|i| p.rgb[*i as usize * 3] == 70 && i % p.w < 80).collect();
+            let y = |i: &u32| i / p.w * 1000 / p.h;
+            Ok(if user.contains("label") && !at.is_empty() { format!("{},0,{},{}]", y(&at[0]), y(at.last().unwrap()), 80_000 / p.w) } else { "400,400,600,600]".into() })
+        }
+        fn show(&mut self, p: Option<&crate::Picture>, _: bool) {
+            self.1 = p.cloned();
+        }
+        fn write(&mut self, _: &str, _: &str, _: &str) -> Result<String, String> { Ok("A clip; it selects the clip.".into()) }
+    }
+    const DRAG: &str = r#"{"note":"Add it","do":"drag_seen","what":"the sunrise clip","onto":"the start of the Video 1 track"}"#;
+
+    fn cut(d: &mut Editor, goal: &str, steps: &[&'static str]) -> String {
+        let mut p = Person::default();
+        let o = Agent { desktop: d, planner: &mut Cutter(steps.iter().copied().collect(), None), session: &mut p, log: &mut Log::off(), max_steps: 10, mode: Mode::Full, past: &mut vec![] }.run(goal);
+        match o { Outcome::Done { message } => message, o => panic!("{o:?} {:?}", p.asked) }
+    }
+
+    #[test]
+    fn a_drag_is_checked_put_right_once_and_told_as_it_is() {
+        let goal = "Drag the sunrise clip to the start of the Video 1 track";
+        let editor = |lands, stiff| Editor { clip: None, lands, stiff, drags: vec![] };
+        let mut d = editor(103, false);
+        assert!(cut(&mut d, goal, &[DRAG]).contains("checked that it landed there"));
+        assert_eq!(d.drags.len(), 1);
+        // Too far right: moved by just as much as it was off.
+        let mut d = editor(500, false);
+        let said = cut(&mut d, goal, &[DRAG]);
+        assert!(said.contains("so I moved it"), "{said}");
+        assert!(d.drags.len() == 2 && d.clip.unwrap().abs_diff(100) < 8, "{:?} {:?}", d.clip, d.drags);
+        // It won't move. Say so, and don't keep trying.
+        let mut d = editor(500, true);
+        let said = cut(&mut d, goal, &[DRAG]);
+        assert!(said.contains("too far right") && said.contains("yourself"), "{said}");
+        assert_eq!(d.drags.len(), 2);
+        // Said at the end too, when there was more to do after it.
+        let mut d = editor(500, true);
+        let said = cut(&mut d, "Drag the sunrise clip to the start of the Video 1 track, then tell me the name of the project", &[DRAG, DONE, DONE, DONE]);
+        assert!(said.contains("too far right"), "{said}");
+    }
+
+    struct Away(Script);
+    impl Planner for Away {
+        fn away(&self) -> bool { true }
+        fn plan(&mut self, a: &str, b: &str, c: Option<&Action>) -> Result<String, String> { self.0.plan(a, b, c) }
+        fn write(&mut self, _: &str, user: &str, _: &str) -> Result<String, String> { self.0.1.push(user.into()); Ok("- Hello".into()) }
+    }
+    #[test]
+    fn a_password_app_is_never_shown_to_an_online_model() {
+        for mode in [Mode::Auto, Mode::Full, Mode::Plan, Mode::Chat] {
+            let mut d = mail();
+            (d.screen.app, d.screen.app_id) = ("Passwords".into(), "com.apple.Passwords".into());
+            d.screen.elements[2].name = "bank 1234".into();
+            let mut m = Away(Script([DONE].into(), vec![]));
+            let o = Agent { desktop: &mut d, planner: &mut m, session: &mut Person::default(), log: &mut Log::off(), max_steps: 3, mode, past: &mut vec![] }.run("What is my bank code?");
+            assert!(m.0.1.iter().all(|sent| !sent.contains("1234")), "{mode:?}");
+            assert_eq!(matches!(o, Outcome::Stuck { .. }), mode != Mode::Chat, "{o:?}");
+        }
     }
 
     struct Grabbed(Fake);

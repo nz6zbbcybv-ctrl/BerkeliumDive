@@ -4,6 +4,7 @@ People arrive knowing ChatGPT's Skydive, so Berkelium Dive works the same way: o
 
 ## Parts
 - **Bar**, 272 points wide, 360 with text in it. One bar for everything: type in it, talk to it, and watch it. While working it shows the current step, with your request under it in small type. It grows to six lines.
+- **Model menu**: a chip for a model on this Mac, a cloud for an online one. It makes room while you type, but the cloud always stays, so you can see when words leave the Mac.
 - **Light**: blue at heart, white at the edge, a pebble rather than a circle. Small in the bar, 64 points above it while you talk.
 - **Question**: a centred card with two equal buttons. It replaces everything else until answered. The main button is solid black or white.
 - **Note**: the answer, in the same glass as the bar, until dismissed. It is also spoken, unless turned off.
