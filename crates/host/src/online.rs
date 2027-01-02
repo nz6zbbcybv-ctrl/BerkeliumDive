@@ -1,10 +1,11 @@
 //! A model that runs at a company the person chose, with their own key. This
 //! process stays locked offline: requests go out through the window to
 //! `berkelium-cloud`, the one helper that may reach those companies, and the
-//! answers come back the same way. No key ever comes here.
+//! answers come back the same way. No key ever comes here. What tools are asked
+//! goes out through `berkelium-tools` in the same manner.
 
 use base64::Engine;
-use berkelium_core::{action, mode, sight, Action, Picture, Planner};
+use berkelium_core::{action, mode, sight, Action, Kit, Picture, Planner};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
@@ -16,6 +17,8 @@ const LIMIT: Duration = Duration::from_secs(150);
 
 /// Carries questions out and answers back.
 pub struct Line {
+    /// What a question is called, and giving up on it.
+    names: (&'static str, &'static str),
     say: Box<dyn Fn(Value) + Send + Sync>,
     waiting: Mutex<Option<(u64, Sender<Result<String, String>>)>>,
     count: AtomicU64,
@@ -24,7 +27,10 @@ pub struct Line {
 
 impl Line {
     pub fn new(say: impl Fn(Value) + Send + Sync + 'static) -> Self {
-        Line { say: Box::new(say), waiting: Mutex::new(None), count: AtomicU64::new(0), stopped: AtomicBool::new(false) }
+        Self::named(("think", "think_stop"), say)
+    }
+    pub fn named(names: (&'static str, &'static str), say: impl Fn(Value) + Send + Sync + 'static) -> Self {
+        Line { names, say: Box::new(say), waiting: Mutex::new(None), count: AtomicU64::new(0), stopped: AtomicBool::new(false) }
     }
     pub fn clear(&self) {
         self.stopped.store(false, Ordering::SeqCst);
@@ -32,7 +38,7 @@ impl Line {
     pub fn cancel(&self) {
         self.stopped.store(true, Ordering::SeqCst);
         if self.waiting.lock().unwrap().take().is_some() {
-            (self.say)(json!({ "event": "think_stop" }));
+            (self.say)(json!({ "event": self.names.1 }));
         }
     }
     /// An answer. One that comes too late, for an earlier question, is dropped.
@@ -42,7 +48,7 @@ impl Line {
             let _ = waiting.take().expect("just seen").1.send(answer);
         }
     }
-    fn ask(&self, mut question: Value) -> Result<String, String> {
+    pub fn ask(&self, mut question: Value) -> Result<String, String> {
         let id = self.count.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = channel();
         *self.waiting.lock().unwrap() = Some((id, tx));
@@ -50,14 +56,14 @@ impl Line {
             self.waiting.lock().unwrap().take();
             return Err("Stopped.".into());
         }
-        (question["event"], question["id"]) = ("think".into(), id.into());
+        (question["event"], question["id"]) = (self.names.0.into(), id.into());
         (self.say)(question);
         match rx.recv_timeout(LIMIT) {
             Ok(answer) => answer,
             Err(RecvTimeoutError::Disconnected) => Err("Stopped.".into()),
             Err(RecvTimeoutError::Timeout) => {
                 self.cancel();
-                Err("The online model took too long to answer.".into())
+                Err(if self.names.0 == "think" { "The online model took too long to answer." } else { "It took too long." }.into())
             }
         }
     }
@@ -70,12 +76,13 @@ pub struct Online {
     line: Arc<Line>,
     picture: Option<(Value, u32, u32)>,
     listed: bool,
+    kit: Kit,
     pub steps: Vec<u64>,
 }
 
 impl Online {
     pub fn new(provider: String, model: String, sees: bool, line: Arc<Line>) -> Self {
-        Online { provider, model, sees, line, picture: None, listed: true, steps: vec![] }
+        Online { provider, model, sees, line, picture: None, listed: true, kit: Kit::default(), steps: vec![] }
     }
     pub fn same(&self, provider: &str, model: &str) -> bool {
         self.provider == provider && self.model == model
@@ -101,7 +108,8 @@ impl Planner for Online {
         true
     }
     fn plan(&mut self, system: &str, user: &str, not: Option<&Action>) -> Result<String, String> {
-        let kinds = action::kinds(not, self.picture.is_some(), self.listed);
+        let mut kinds = action::kinds(not, self.picture.is_some(), self.listed);
+        kinds.extend(self.kit.kinds(not));
         let system = format!("{system}\n\nReply with only the JSON object and nothing around it. For this turn \"do\" must be one of: {}.", kinds.join(", "));
         let mut user = user.to_string();
         for last in [false, true] {
@@ -113,6 +121,9 @@ impl Planner for Online {
             }
         }
         unreachable!("the second try always returns")
+    }
+    fn offer(&mut self, kit: &Kit) {
+        self.kit = kit.clone();
     }
     fn show(&mut self, picture: Option<&Picture>, listed: bool) {
         self.listed = listed;

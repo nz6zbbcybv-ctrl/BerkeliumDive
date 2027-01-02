@@ -1,6 +1,6 @@
 use base64::Engine;
 use berkelium_core::action::grammar;
-use berkelium_core::{sight, Action, Picture, Planner};
+use berkelium_core::{sight, Action, Kit, Picture, Planner};
 use serde::Deserialize;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -24,6 +24,7 @@ pub struct Brain {
     /// A picture, and the early one that stands in for it.
     stands: Option<(Arc<Vec<u8>>, Picture)>,
     listed: bool,
+    kit: Kit,
     pub steps: Vec<u64>,
 }
 
@@ -68,7 +69,7 @@ struct Reply {
 
 impl Brain {
     pub fn new(model: PathBuf) -> Self {
-        Brain { model, running: None, wire: Wire::default(), early: None, picture: None, ahead: None, stands: None, listed: true, steps: vec![] }
+        Brain { model, running: None, wire: Wire::default(), early: None, picture: None, ahead: None, stands: None, listed: true, kit: Kit::default(), steps: vec![] }
     }
     pub fn wire(&self) -> Wire {
         self.wire.clone()
@@ -86,7 +87,7 @@ impl Brain {
         }
         (self.early, self.ahead) = (None, None);
         self.show(picture, listed);
-        if let Ok(Reply { text: Some(text), .. }) = self.ask(system, user, &grammar(None, self.picture.is_some(), listed), 700) {
+        if let Ok(Reply { text: Some(text), .. }) = self.ask(system, user, &self.kit.grammar(grammar(None, self.picture.is_some(), listed), None), 700) {
             self.early = Some((user.into(), text));
             self.ahead = picture.cloned();
         }
@@ -157,9 +158,12 @@ impl Planner for Brain {
             self.steps.push(0);
             return Ok(text);
         }
-        let reply = self.ask(system, user, &grammar(not, self.picture.is_some(), self.listed), 700)?;
+        let reply = self.ask(system, user, &self.kit.grammar(grammar(not, self.picture.is_some(), self.listed), not), 700)?;
         self.steps.push(reply.millis);
         reply.text.ok_or_else(|| reply.error.unwrap_or_default())
+    }
+    fn offer(&mut self, kit: &Kit) {
+        self.kit = kit.clone();
     }
     fn show(&mut self, picture: Option<&Picture>, listed: bool) {
         self.listed = listed;

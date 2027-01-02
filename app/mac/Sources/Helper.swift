@@ -10,9 +10,10 @@ final class Helper {
     var heard: ([String: Any]) -> Void = { _ in }
     var running: Bool { process?.isRunning ?? false }
 
-    func launch(_ helper: URL) {
+    func launch(_ helper: URL, _ arguments: [String] = []) {
         let p = Process(), i = Pipe(), o = Pipe()
         p.executableURL = helper
+        p.arguments = arguments
         p.standardInput = i
         p.standardOutput = o
         p.standardError = FileHandle.nullDevice

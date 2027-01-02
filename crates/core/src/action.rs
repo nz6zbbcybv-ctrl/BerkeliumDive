@@ -25,6 +25,10 @@ pub enum Action {
     DragSeen { what: String, onto: String, #[serde(default)] spot: Spot, #[serde(default)] to: Spot },
     /// Types where the cursor already is.
     TypeText { text: String },
+    /// Uses a tool from a connector the person added, or web search.
+    UseTool { tool: String, args: serde_json::Map<String, serde_json::Value> },
+    /// Reads directions the person installed.
+    UseSkill { skill: String },
     Wait,
     AskUser { question: String },
     Done { message: String },
@@ -86,7 +90,7 @@ pub fn grammar_without(action: Option<&Action>) -> String {
         Some(Action::Scroll { .. }) => "scroll",
         Some(Action::AskUser { .. }) => "ask",
         // Finishing must always be possible.
-        Some(Action::Wait | Action::Done { .. } | Action::ClickSeen { .. } | Action::DragSeen { .. } | Action::TypeText { .. }) | None => return GRAMMAR.into(),
+        Some(Action::Wait | Action::Done { .. } | Action::ClickSeen { .. } | Action::DragSeen { .. } | Action::TypeText { .. } | Action::UseTool { .. } | Action::UseSkill { .. }) | None => return GRAMMAR.into(),
     };
     GRAMMAR
         .lines()
@@ -178,6 +182,12 @@ pub fn tidy(text: &str, kinds: &[String]) -> Result<String, String> {
         "click_seen" => { put("what", words("what", 200, false)?); put("times", if all["times"] == 2 { 2 } else { 1 }.into()); }
         "drag_seen" => { put("what", words("what", 200, false)?); put("onto", words("onto", 200, false)?); }
         "type_text" => { put("text", words("text", 8000, false)?); }
+        "use_tool" => {
+            put("tool", words("tool", 200, false)?);
+            let args = match &all["args"] { Value::Null => json!({}), v if v.is_object() && v.to_string().len() < 20000 => v.clone(), _ => return Err("\"args\" must be an object".into()) };
+            put("args", args);
+        }
+        "use_skill" => { put("skill", words("skill", 200, false)?); }
         "wait" => {}
         _ => return Err("that action is not known".into()),
     }
@@ -274,6 +284,8 @@ mod tests {
             r#"{"note":"n","do":"drag_seen","what":"clip","onto":"the timeline"}"#,
             r#"{"note":"n","do":"type_text","text":"a"}"#,
             r#"{"note":"n","do":"wait"}"#,
+            r#"{"note":"n","do":"use_tool","tool":"t","args":{"a":[1]}}"#,
+            r#"{"note":"n","do":"use_skill","skill":"s"}"#,
             r#"{"note":"n","do":"done","message":"ok"}"#,
         ] {
             Step::parse(t).unwrap();

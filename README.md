@@ -1,6 +1,6 @@
 # Berkelium Dive
 
-**A private computer assistant that runs on your Mac.** Say or type what you want done, and it clicks, types and chooses menus for you. The model, the speech and the voice all run on your Mac, and macOS itself cuts Berkelium Dive off from the internet. There are two exceptions, both off until you turn them on: [online models](#online-models-optional) and a [Fish Audio voice](#fish-audio-voice-optional).
+**A private computer assistant that runs on your Mac.** Say or type what you want done, and it clicks, types and chooses menus for you. The model, the speech and the voice all run on your Mac, and macOS itself cuts Berkelium Dive off from the internet. There are a few exceptions, all off until you turn them on: [online models](#online-models-optional), a [Fish Audio voice](#voices), and [web search and connectors](#web-search-connectors-and-skills).
 
 ![Berkelium Dive partway through a task](docs/task.png)
 
@@ -18,7 +18,7 @@ It tries to get online from inside the lock four different ways and shows you th
 
 | | Berkelium Dive | ChatGPT Skydive |
 |---|---|---|
-| Where your screen goes | Nowhere, unless you pick an online model. It reads control names on your Mac. Pictures are off unless you turn them on | Live video of your desktop, streamed to OpenAI |
+| Where your screen goes | Nowhere, unless you pick an online model. A web search or connector gets only the details it is asked with. It reads control names on your Mac. Pictures are off unless you turn them on | Live video of your desktop, streamed to OpenAI |
 | Usage limits | None | [About 5 hours a week](https://pcworld.com/article/3313128/chatgpts-new-skydive-voice-controls-chew-through-a-weeks-usage-in-hours.html) on the $100 plan |
 | Model | Yours to choose: on your Mac, or online with your own key | OpenAI's |
 | Source code | Public | Closed |
@@ -65,9 +65,31 @@ While an online model is picked, **each request you send goes to that company, t
 
 A separate small program does the sending. Everything else stays locked offline. It has been tested against stand-ins for these companies, and the real ones with a made-up key, but not yet with a real key. So how well each model operates a Mac hasn't been measured.
 
-## Fish Audio voice (optional)
+## Voices
 
-By default results are spoken by a voice on your Mac. In Settings you can use [Fish Audio](https://fish.audio) with your own API key instead. Then **the words it says are sent to Fish Audio's servers, and they can include words from your screen.** A separate small program does this. It gets only those words, and everything else stays locked offline. If Fish Audio fails, your Mac's voice takes over.
+Pick one in Settings, under Voice.
+
+- **Kokoro**, a natural voice that runs on your Mac, with the internet blocked. Once loaded, it starts speaking in about 0.3 seconds on an M4 Max. Loading takes about 5 seconds, so it begins when you open the bar. It uses up to about 1.8 GB of memory and closes after four idle minutes. It isn't part of the app. To install it (needs [uv](https://docs.astral.sh/uv/)):
+
+```sh
+K="$HOME/Library/Application Support/Berkelium Dive/kokoro"
+uv venv --python 3.11 "$K"
+uv pip install -p "$K/bin/python" kokoro==0.9.4 "en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
+uvx hf download hexgrad/Kokoro-82M --local-dir "$K/model"
+```
+
+- **Your Mac's own voice.** It also takes over if the one you picked fails.
+- **Fish Audio**, online, with your own API key. **The words it says are sent to Fish Audio's servers, and they can include words from your screen.** A separate small program does this, and gets only those words.
+
+## Web search, connectors and skills
+
+All in Settings, under Tools. Web search and connectors are off until you turn them on.
+
+- **Web search** looks things up while it works. Searches go to [Exa](https://exa.ai), which allows some without a key. It asks first if a search holds an address or long number that you didn't give, or if it wants to open a web page that neither you nor a search mentioned.
+- **Connectors** are [MCP](https://modelcontextprotocol.io) servers: an online one, with a key if it needs one, or a program on your Mac. You are asked before each use and see exactly what will be sent. You can let a connector you trust read without asking. Full access mode doesn't ask about tools that say they only read. Connectors that need you to sign in through a browser don't work yet.
+- **Skills** are directions you write once, such as how you like meeting notes. Each is a folder with a `SKILL.md` in `~/Library/Application Support/Berkelium Dive/skills`, with a `name` and `description` at the top. They are only read: any scripts in them are not run.
+
+Tools work in Plan, Auto and Full access. Chat mode only talks. In our test with Gemma 4 26B, it picked the right tool, or rightly none, in 21 of 22 cases.
 
 ## Why it feels quick
 

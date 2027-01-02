@@ -4,7 +4,7 @@
 
 use crate::{brain::{Brain, Wire}, models, online::{Line, Online}};
 use berkelium_core::log::{folder, Log};
-use berkelium_core::{agent::open_only, prompt, Agent, Answer, Desktop, Event, Mode, Outcome, Planner, Question, Session};
+use berkelium_core::{agent::open_only, prompt, tools, Agent, Answer, Desktop, Event, Kit, Mode, Outcome, Planner, Question, Session, Skill, Tool};
 use berkelium_mac::MacDesktop;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -53,6 +53,12 @@ enum Command {
     },
     /// What the online model answered, or why it didn't.
     Thought { id: u64, text: Option<String>, error: Option<String> },
+    /// Every tool that can be used now, in place of the ones before.
+    Tools { tools: Vec<Tool> },
+    /// Whether installed skills may be used.
+    Skills { on: bool },
+    /// What a tool answered, or why it didn't.
+    ToolResult { id: u64, text: Option<String>, error: Option<String> },
     RequestAccess,
     ClearHistory,
 }
@@ -67,6 +73,10 @@ enum Work {
 
 struct Shared {
     line: Arc<Line>,
+    /// To the tools.
+    desk: Line,
+    tools: Mutex<Vec<Tool>>,
+    skills: AtomicBool,
     answers: Mutex<Option<Sender<Answer>>>,
     stop: AtomicBool,
     wire: Mutex<Wire>,
@@ -90,6 +100,24 @@ impl Shared {
     }
 }
 
+/// Each skill is a folder with a SKILL.md in it, the same as for other helpers.
+fn skills(folder: &std::path::Path) -> Vec<Skill> {
+    let mut all: Vec<Skill> = std::fs::read_dir(folder).into_iter().flatten().flatten().take(200).filter_map(|d| {
+        let file = d.path().join("SKILL.md");
+        let small = std::fs::metadata(&file).is_ok_and(|m| m.is_file() && m.len() < 200_000);
+        tools::skill(&d.file_name().to_string_lossy(), &std::fs::read_to_string(file).ok().filter(|_| small)?)
+    }).collect();
+    all.sort_by(|a, b| a.name.cmp(&b.name));
+    all.dedup_by(|a, b| a.name == b.name);
+    all
+}
+
+impl Shared {
+    fn kit(&self) -> Kit {
+        Kit { tools: self.tools.lock().unwrap().clone(), skills: if self.skills.load(Ordering::SeqCst) { skills(&folder().join("skills")) } else { vec![] } }
+    }
+}
+
 fn emit(event: &Value) {
     let mut out = std::io::stdout().lock();
     // If the window has gone there is nobody to tell.
@@ -106,6 +134,9 @@ pub fn serve() {
     let _ = std::fs::create_dir_all(folder());
     let shared = Arc::new(Shared {
         line: Arc::new(Line::new(|q| emit(&q))),
+        desk: Line::named(("tool", "tool_stop"), |q| emit(&q)),
+        tools: Default::default(),
+        skills: Default::default(),
         answers: Default::default(),
         stop: Default::default(),
         wire: Default::default(),
@@ -138,6 +169,7 @@ pub fn serve() {
                     "model": model,
                     "idle_minutes": IDLE_MINUTES,
                     "memory": models::memory_gb().round(),
+                    "skills": skills(&folder().join("skills")).into_iter().map(|s| s.name).collect::<Vec<_>>(),
                 }));
             }
             Command::Start { goal, mode } => {
@@ -149,6 +181,7 @@ pub fn serve() {
                     }
                     shared.wire.lock().unwrap().clear();
                     shared.line.clear();
+                    shared.desk.clear();
                     let _ = work.send(Work::Goal(goal, mode));
                 }
             }
@@ -166,9 +199,15 @@ pub fn serve() {
                 shared.answers.lock().unwrap().take(); // Dropping it counts as a no.
                 shared.wire.lock().unwrap().cancel();
                 shared.line.cancel();
+                shared.desk.cancel();
             }
             Command::Thought { id, text, error } => {
                 shared.line.heard(id, text.ok_or_else(|| error.unwrap_or_else(|| "The online model didn’t answer.".into())));
+            }
+            Command::Tools { tools } => *shared.tools.lock().unwrap() = tools,
+            Command::Skills { on } => shared.skills.store(on, Ordering::SeqCst),
+            Command::ToolResult { id, text, error } => {
+                shared.desk.heard(id, text.ok_or_else(|| error.unwrap_or_else(|| "It didn’t answer.".into())));
             }
             Command::Online { provider, model, sees } => {
                 let _ = work.send(Work::Online((!provider.is_empty() && !model.is_empty()).then_some((provider, model, sees))));
@@ -273,7 +312,9 @@ fn worker(shared: Arc<Shared>, inbox: Receiver<Work>) {
                 }
                 *shared.hinted.lock().unwrap() = goal.clone();
                 if let (Ok(screen), true) = (MacDesktop::new().look(), current()) {
-                    b.think_ahead(&prompt::system(&screen), &prompt::user(&goal, &[], &screen), screen.picture.as_ref(), !screen.elements.is_empty());
+                    let kit = shared.kit().fitting(&goal);
+                    b.offer(&kit);
+                    b.think_ahead(&format!("{}{}", prompt::system(&screen), kit.told()), &prompt::with_apt(prompt::user(&goal, &[], &screen), kit.apt(&goal, &[])), screen.picture.as_ref(), !screen.elements.is_empty());
                 }
                 shared.hinted.lock().unwrap().clear();
             }
@@ -343,5 +384,11 @@ impl Session for Window<'_> {
     }
     fn stopped(&self) -> bool {
         self.shared.stop.load(Ordering::SeqCst)
+    }
+    fn kit(&mut self) -> Kit {
+        self.shared.kit()
+    }
+    fn call(&mut self, tool: &str, args: &serde_json::Map<String, Value>) -> Result<String, String> {
+        self.shared.desk.ask(json!({ "tool": tool, "args": args }))
     }
 }

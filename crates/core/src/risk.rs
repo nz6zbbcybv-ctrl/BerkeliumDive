@@ -255,11 +255,13 @@ fn passive(e: &Element) -> bool {
 
 pub fn assess(action: &Action, screen: &Screen, goal: &str) -> Risk {
     let app = &screen.app_id;
-    let acts = !matches!(action, Action::OpenApp { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. });
+    let acts = !matches!(action, Action::OpenApp { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::UseTool { .. } | Action::UseSkill { .. });
     if acts && is(app, VAULTS) {
         return Risk::Never(format!("I don't operate password apps such as {}.", screen.app));
     }
     match action {
+        // Tools have rules of their own, and never come this way.
+        Action::UseTool { .. } | Action::UseSkill { .. } => Risk::Never("That isn’t something on the screen.".into()),
         Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::Scroll { .. } => Risk::Fine,
         Action::OpenApp { app } if app.contains('/') || app.starts_with('-') || app.contains(':') => {
             Risk::Never("I only open apps by name.".into())
@@ -464,7 +466,7 @@ fn lasting(action: &Action, screen: &Screen) -> bool {
     let unclear = |n: &str| !n.chars().any(char::is_alphanumeric) || n.chars().any(|c| c.is_alphabetic() && !c.is_ascii());
     let risky = |n: &str| unclear(n) || has(n, RISKY).is_some();
     match action {
-        Action::OpenApp { .. } | Action::GoTo { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::Scroll { .. } => false,
+        Action::OpenApp { .. } | Action::GoTo { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::Scroll { .. } | Action::UseTool { .. } | Action::UseSkill { .. } => false,
         _ if is(app, SHELLS) => true,
         Action::Click { id } => screen.element(*id).is_none_or(|e| risky(&e.name)),
         Action::ClickSeen { what, .. } => risky(&plainly(what)),

@@ -1,5 +1,5 @@
-// Speaks with Fish Audio. This is the only part of Berkelium Dive that can go
-// online, and it runs only if the person turned it on. It is given the words to
+// Speaks with Fish Audio. It is one of the few parts of Berkelium Dive that can
+// go online, and it runs only if the person turned it on. It is given the words to
 // say and nothing else: it can't read their files, write any, or start programs.
 // It talks to one address and follows no redirects.
 //   stdin   {"key":…,"model":…,"voice":…}   then {"say":…}, {"warm":true}, {"stop":true}
@@ -36,7 +36,8 @@ final class Talker: NSObject, URLSessionDataDelegate {
         let c = URLSessionConfiguration.ephemeral
         c.urlCache = nil
         c.httpCookieStorage = nil
-        c.timeoutIntervalForRequest = 8
+        // The free model can take a while to begin.
+        c.timeoutIntervalForRequest = 20
         return URLSession(configuration: c, delegate: self, delegateQueue: .main)
     }()
     private let engine = AVAudioEngine(), player = AVAudioPlayerNode()
@@ -61,9 +62,9 @@ final class Talker: NSObject, URLSessionDataDelegate {
     func warm() {
         var r = URLRequest(url: URL(string: base + "/apikey/self")!)
         r.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
-        session.dataTask(with: r) { _, response, error in
+        session.dataTask(with: r) { data, response, error in
             let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 200 { tell("valid") } else { tell("failed", ["why": Talker.reason(code, error)]) }
+            if code == 200 { tell("valid") } else { tell("failed", ["why": Talker.reason(code, error, data ?? Data())]) }
         }.resume()
     }
 
@@ -96,10 +97,16 @@ final class Talker: NSObject, URLSessionDataDelegate {
         started = false
     }
 
-    private static func reason(_ code: Int, _ error: Error?) -> String {
+    /// What Fish Audio itself said comes along, because it knows the reason best.
+    private static func reason(_ code: Int, _ error: Error?, _ body: Data = Data()) -> String {
+        let theirs = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["message"] as? String ?? ""
+        return plain(code, error) + (theirs.isEmpty ? "" : " It said: “\(theirs.prefix(160))”")
+    }
+    private static func plain(_ code: Int, _ error: Error?) -> String {
+        if (error as? URLError)?.code == .timedOut { return "Fish Audio took too long to answer." }
         switch code {
         case 401: return "Fish Audio didn’t accept the key."
-        case 402: return "The Fish Audio account is out of credit. The free voice still works."
+        case 402: return "Fish Audio wants credit on this account."
         case 403: return "This Fish Audio key isn’t allowed to make speech."
         case 429: return "Fish Audio is getting too many requests right now."
         case 400: return "Fish Audio refused the request. Check the voice ID."
@@ -154,13 +161,14 @@ final class Talker: NSObject, URLSessionDataDelegate {
         completionHandler(.allow)
     }
     func urlSession(_ s: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard dataTask === task, status == 200 else { return }
+        guard dataTask === task else { return }
+        guard status == 200 else { if problem.count < 4000 { problem.append(data) }; return }
         held.append(data)
         play(all: false)
     }
     func urlSession(_ s: URLSession, task t: URLSessionTask, didCompleteWithError error: Error?) {
         guard t === task else { return }
-        guard status == 200, error == nil else { return fail(Talker.reason(status == 200 ? 0 : status, error)) }
+        guard status == 200, error == nil else { return fail(Talker.reason(status == 200 ? 0 : status, error, problem)) }
         arrived = true
         play(all: true)
         if waiting == 0 { started ? finish() : fail("Fish Audio sent no sound.") }

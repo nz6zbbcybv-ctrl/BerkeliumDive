@@ -65,7 +65,16 @@ enum Snapshot {
         let back = Color(nsColor: .windowBackgroundColor)
         picture("7-setup", Setup(engine: sample { $0.accessibility = false }) {}.background(back), dark: false)
         picture("8-settings", Settings(engine: sample { _ in }).background(back), dark: false)
-        picture("8-settings-fish", Settings(engine: sample { $0.fishy = true; $0.fishOnline = true }).background(back), dark: false)
+        picture("8-settings-fish", Settings(engine: sample { $0.talk = .fish; $0.fishOnline = true }, page: .voice).background(back), dark: false)
+        picture("8-settings-voice", Settings(engine: sample { _ in }, page: .voice).background(back), dark: false)
+        picture("8-settings-tools", Settings(engine: sample { _ in }, page: .tools).background(back), dark: false)
+        picture("8-settings-tools-used", Settings(engine: sample {
+            $0.box.web = true; $0.box.online = true; $0.skills = ["meeting-notes", "weekly-report"]
+            $0.box.all = [Connector(id: "a", name: "My notes", url: "https://example.com/mcp"), Connector(id: "b", name: "Files", command: "npx -y some-mcp-server", on: false)]
+            $0.box.state = ["web": "Ready. 2 tools.", "a": "Ready. 12 tools."]
+        }, page: .tools).background(back), dark: false)
+        picture("8-settings-tools-add", Form { Tools(engine: sample { _ in }, box: Toolbox(), adding: .program) }.formStyle(.grouped).frame(width: 480, height: 640).background(back), dark: false)
+        picture("8-settings-privacy", Settings(engine: sample { $0.box.online = true; $0.fishOnline = true }, page: .privacy).background(back), dark: false)
         picture("8-settings-online", Settings(engine: sample(away)).background(back), dark: false)
         picture("8-settings-online-new", Settings(engine: sample { $0.online = true; $0.cloudOnline = true; $0.company = .other }).background(back), dark: false)
         picture("8-settings-smaller", Settings(engine: sample { $0.models.append(.init(name: "qwen2.5:14b-instruct", path: "b", gigabytes: 9)); $0.model = "b" }).background(back), dark: false)

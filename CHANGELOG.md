@@ -12,7 +12,8 @@ First public version, for Macs with Apple silicon.
 - Can read the words in apps that don't name their controls. Off at first.
 - Says the result aloud. Can be turned off.
 - One mode picker: Chat, Plan, Auto and Full access.
-- Can speak with Fish Audio, using your own key. Off at first, and the only part that goes online.
+- Speaks with Kokoro, a natural voice on your Mac, once it is installed. Fish Audio, with your own key, is an option.
+- Web search, connectors (MCP servers, online or on your Mac) and skills. Web search and connectors are off at first.
 - A model menu in the bar. Besides models on your Mac, it can use ones from OpenAI, Anthropic, Google, OpenRouter and services like them, with your own key. Off at first.
 - Runs Gemma 4 models.
 - Can see, click and drag in apps that draw their own buttons, with a model that can see. Off at first.

@@ -609,7 +609,7 @@ impl Desktop for MacDesktop {
                 app.set_flag("AXFrontmost", true);
                 press(pid, &[], if *down { "pagedown" } else { "pageup" })
             }
-            Action::OpenApp { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } => Ok(()),
+            Action::OpenApp { .. } | Action::Wait | Action::AskUser { .. } | Action::Done { .. } | Action::UseTool { .. } | Action::UseSkill { .. } => Ok(()),
         }
     }
 

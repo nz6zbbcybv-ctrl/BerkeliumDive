@@ -1,4 +1,5 @@
 import AVFoundation
+import Combine
 import ApplicationServices
 import Foundation
 import Speech
@@ -51,8 +52,18 @@ final class Engine: ObservableObject {
     /// Read apps that name nothing from a picture of their window. Off at first.
     @Published var eyes = UserDefaults.standard.bool(forKey: "eyes") { didSet { UserDefaults.standard.set(eyes, forKey: "eyes"); send("eyes", ["on": eyes, "ask": true]) } }
     @Published var eyesAllowed = false
-    /// Speak with Fish Audio, which sends the spoken words to its servers. Off at first.
-    @Published var fishy = UserDefaults.standard.bool(forKey: "fish") { didSet { UserDefaults.standard.set(fishy, forKey: "fish") } }
+    /// The voice results are said with. Fish Audio sends the spoken words to its servers.
+    @Published var talk = Talk(rawValue: UserDefaults.standard.string(forKey: "talk") ?? "") ?? .kokoro { didSet {
+        UserDefaults.standard.set(talk.rawValue, forKey: "talk")
+        hush()
+        if talk != .kokoro { kokoro.quit() }
+        // Leaving it needs no reopening: the helper ends at once.
+        if talk != .fish { fish.quit(); fishOnline = false }
+    } }
+    @Published var kokoroVoice = UserDefaults.standard.string(forKey: "kokoroVoice") ?? "af_heart" { didSet { UserDefaults.standard.set(kokoroVoice, forKey: "kokoroVoice") } }
+    @Published var kokoroState = ""
+    private let kokoro = Kokoro()
+    var fishy: Bool { talk == .fish }
     @Published var fishModel = UserDefaults.standard.string(forKey: "fishModel") ?? "s3-pro-free" { didSet { UserDefaults.standard.set(fishModel, forKey: "fishModel"); tellFish() } }
     @Published var fishVoice = UserDefaults.standard.string(forKey: "fishVoice") ?? "" { didSet { UserDefaults.standard.set(fishVoice, forKey: "fishVoice"); tellFish() } }
     @Published var fishState = ""
@@ -74,6 +85,12 @@ final class Engine: ObservableObject {
     /// The online model that was picked. Kept while online models are off.
     @Published var picked = UserDefaults.standard.data(forKey: "picked").flatMap { try? JSONDecoder().decode(Remote.self, from: $0) }
     private let cloud = Helper()
+    let box = Toolbox()
+    private var boxing: AnyCancellable?
+    /// Directions the person installed, by name.
+    @Published var skills: [String] = []
+    @Published var skilled = UserDefaults.standard.object(forKey: "skilled") as? Bool ?? true { didSet { UserDefaults.standard.set(skilled, forKey: "skilled"); send("skills", ["on": skilled]) } }
+    static let skillFolder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Berkelium Dive/skills")
     @Published var side = HorizontalAlignment.center
 
     @Published var known = false
@@ -121,6 +138,9 @@ final class Engine: ObservableObject {
         input = i.fileHandleForWriting
         sendPace()
         send("eyes", ["on": eyes])
+        send("skills", ["on": skilled])
+        box.send = { [weak self] in self?.send($0, $1) }
+        boxing = box.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
     }
     /// Only called before this app locks itself offline, and only if it was turned on.
     func launchFish(helper: URL) {
@@ -154,11 +174,29 @@ final class Engine: ObservableObject {
         if fishKeyed { fish.send(["warm": true]) }
     }
     private var useFish: Bool { fishy && fishKeyed && fish.running }
+    /// Kokoro's voice reads letters it knows. Other writing is left to the Mac's.
+    private func useKokoro(_ text: String) -> Bool {
+        let letters = text.unicodeScalars.filter(\.properties.isAlphabetic)
+        return talk == .kokoro && Kokoro.here && letters.filter { $0.value < 0x250 }.count * 2 >= letters.count
+    }
+    private var kokoroName: String { let all = Kokoro.voices; return all.contains(kokoroVoice) ? kokoroVoice : all.first ?? kokoroVoice }
     func speak(_ text: String) {
-        if useFish { fish.send(["say": Speaker.short(text)]) } else { speaker.say(text) }
+        if useFish { fish.send(["say": Speaker.short(text)]) } else if useKokoro(text) {
+            kokoro.failed = { text, why in
+                self.kokoroState = why
+                if self.speaks { self.speaker.say(text) }
+            }
+            kokoroState = ""
+            kokoro.say(Speaker.short(text), kokoroName)
+        } else { speaker.say(text) }
+    }
+    /// Gets the voice ready while the work is being done.
+    private func warmVoice() {
+        if useFish { fish.send(["warm": true]) } else if useKokoro("") { kokoro.warm(kokoroName) } else { speaker.warm() }
     }
     func hush() {
         speaker.stop()
+        kokoro.stop()
         fish.send(["stop": true])
     }
 
@@ -260,6 +298,8 @@ final class Engine: ObservableObject {
         case "think":
             if remote != nil, cloud.running { cloud.send(["think": e]) } else { send("thought", ["id": e["id"] ?? 0, "error": "Online models aren’t running. Reopen Berkelium Dive, or pick a model on this Mac."]) }
         case "think_stop": cloud.send(["stop": true])
+        case "tool": box.use(e)
+        case "tool_stop": box.stop()
         case "step":
             waking = false
             steps.append(Step(id: (steps.last?.id ?? 0) + 1, note: e["note"] as? String ?? ""))
@@ -293,6 +333,7 @@ final class Engine: ObservableObject {
             if accessibility { refused = 0; reopen = false } else if AXIsProcessTrusted() { refused += 1; reopen = refused > 2 } else { refused = 0 }
             watchForAccess()
             idleMinutes = e["idle_minutes"] as? Int ?? 3
+            skills = e["skills"] as? [String] ?? []
             model = e["model"] as? String ?? ""
             if let list = e["models"], let data = try? JSONSerialization.data(withJSONObject: list) {
                 models = (try? JSONDecoder().decode([Model].self, from: data)) ?? []
@@ -340,7 +381,11 @@ final class Engine: ObservableObject {
     }
 
     /// Loading the model starts when the person begins to ask.
-    func warm() { if mode == .idle, ready { send("warm") } }
+    func warm() {
+        guard mode == .idle, ready else { return }
+        send("warm")
+        if speaks, useKokoro("") { kokoro.warm(kokoroName) }
+    }
 
     /// Passes on what has been typed or said at each short pause, so the first
     /// step is often worked out by the time the request is finished. Nothing is
@@ -372,7 +417,7 @@ final class Engine: ObservableObject {
         dismiss()
         mode = .working
         send("start", ["goal": text, "mode": access.rawValue])
-        if speaks { if useFish { fish.send(["warm": true]) } else { speaker.warm() } }
+        if speaks { warmVoice() }
     }
 
     func answer(_ yes: Bool, text: String? = nil) {

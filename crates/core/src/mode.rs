@@ -52,6 +52,12 @@ pub fn plan(goal: &str, screen: &Screen) -> String {
     format!("{}The goal, from the person you work for: {}\n\nThe steps:", framed(screen), clean(goal, 2000))
 }
 
+/// So that a plan uses them instead of a browser.
+pub fn with_tools(plan: String, kit: &crate::tools::Kit) -> String {
+    let names: Vec<String> = kit.tools.iter().map(|t| format!("{} ({})", t.name, clean(&t.about, 60))).collect();
+    if names.is_empty() { plan } else { plan.replacen("The goal, from", &format!("Besides apps, these tools can be used directly: {}\n\nThe goal, from", names.join(", ")), 1) }
+}
+
 pub fn steps(list: &str) -> Vec<String> {
     list.lines().map(|l| clean(l.trim().trim_start_matches(['-', '*', ' ']), 110)).filter(|l| !l.is_empty()).take(7).collect()
 }

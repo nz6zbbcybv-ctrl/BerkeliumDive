@@ -110,6 +110,13 @@ pub fn with_menus(user: String, offers: &[String]) -> String {
     format!("{start}\nMenu items in this app that may fit the goal, for choose_menu: {}\n\nThe goal, from the person you work for:{end}", offers.join(", "))
 }
 
+/// Tools and skills that plainly fit, in the same place.
+pub fn with_apt(user: String, apt: Option<String>) -> String {
+    let Some(apt) = apt else { return user };
+    let (start, end) = user.rsplit_once("\nThe goal, from the person you work for:").unwrap_or((&user, ""));
+    format!("{start}\nFits this goal, and is better than doing it by hand: {apt}\n\nThe goal, from the person you work for:{end}")
+}
+
 /// Which part of a longer request to do now. The whole request stays in view.
 pub fn with_part(user: String, done: &[String], now: &str) -> String {
     let (start, end) = user.rsplit_once("\nThe goal, from the person you work for:").unwrap_or((&user, ""));

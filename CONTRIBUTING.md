@@ -5,6 +5,7 @@ cargo test --release                                                      # rule
 cargo test --release -p berkelium-host -- --ignored --nocapture           # a real model on made-up screens
 cargo build --release && python3 bench/run.py                             # real apps; hands off the mouse
 python3 app/mac/cloud/test/test.py                                        # online models, with stand-in companies
+python3 app/mac/tools/test/test.py                                        # connectors, with stand-in servers
 ./scripts/snapshots.sh                                                    # draws every state of the window
 ```
 
@@ -19,7 +20,7 @@ python3 app/mac/cloud/test/test.py                                        # onli
 
 Three rules:
 
-1. Nothing may use the network, except `app/mac/voice` and `app/mac/cloud`, which stay off until the person turns them on. No telemetry, ever.
+1. Nothing may use the network, except `app/mac/voice/main.swift`, `app/mac/cloud` and `app/mac/tools`, which stay off until the person turns them on. No telemetry, ever.
 2. A change that lets something happen without asking needs a test showing why it is safe.
 3. Report benchmark failures along with the passes.
 
